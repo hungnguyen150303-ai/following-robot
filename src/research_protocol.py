@@ -10,6 +10,7 @@ SOURCE_VERSION_PATHS = (
     "src/experiment_logger.py",
     "src/research_ui.py",
     "src/research_protocol.py",
+    "src/research_scheduler.py",
     "src/experiment_protocol.py",
     "src/c1_range_integrity.py",
     "experiments/scripts/validate_research_run.py",

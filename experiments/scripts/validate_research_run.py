@@ -70,6 +70,8 @@ def validate(run_dir: Path) -> Dict:
             issues.append("Lượt yêu cầu RGB-D nhưng recorder không được bật lúc bắt đầu.")
         elif not bag_path.is_file() or bag_path.stat().st_size == 0:
             issues.append("Thiếu bag RGB-D hoặc bag rỗng cho lượt yêu cầu replay.")
+        if recording.get("reopened_ok") is not True:
+            issues.append("Bag RGB-D chưa mở lại/giải mã thành công sau khi đóng.")
     if research_id and phase in {"pilot", "evaluation"} and not metadata.get("reference_ready"):
         issues.append("Lượt A–D thiếu xác nhận nguồn tham chiếu/video độc lập.")
     if (research_id and phase in {"g1", "pilot"}
@@ -103,7 +105,26 @@ def validate(run_dir: Path) -> Dict:
     if research_id and phase == "preflight":
         sync_markers = sum(row.get("event") == "sync_marker" for row in events)
         if sync_markers < 2:
-            warnings.append("G0 cần ít nhất hai sync_marker để ước lượng offset/drift với video ngoài.")
+            issues.append("G0 cần ít nhất hai sync_marker để ước lượng offset/drift với video ngoài.")
+        for required_event in (
+            "g0_gesture_stop", "g0_gesture_follow", "g0_target_loss", "g0_invalid_depth",
+        ):
+            if not any(row.get("event") == required_event for row in events):
+                issues.append(f"G0 thiếu sự kiện kiểm tra {required_event}.")
+        frame_ids = {row.get("frame_idx", "") for row in frames if row.get("frame_idx", "")}
+        if not any(
+            row.get("frame_idx", "") in frame_ids and row.get("source_frame_id", "")
+            for row in commands
+        ):
+            issues.append("G0 không có liên kết frame–lệnh qua frame_idx/source_frame_id.")
+        if not any(row.get("gesture_command") == "stop" for row in frames):
+            issues.append("G0 chưa thấy lệnh STOP trong frames.csv.")
+        if not any(row.get("gesture_command") == "follow" for row in frames):
+            issues.append("G0 chưa thấy lệnh THEO DÕI trong frames.csv.")
+        if int((metadata.get("counts", {}) or {}).get("target_loss_events", 0) or 0) <= 0:
+            issues.append("G0 chưa ghi nhận mất dấu mục tiêu trong chuỗi frame.")
+        if not any("invalid_depth" in row.get("controller_input_state", "") for row in frames):
+            issues.append("G0 chưa ghi nhận depth không hợp lệ và fallback lệnh 0.")
     if research_id and commands and not odometry:
         warnings.append("Có lệnh nhưng không có /odom; không thể kết luận chuyển động thực.")
 

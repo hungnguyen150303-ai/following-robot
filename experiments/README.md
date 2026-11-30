@@ -29,22 +29,24 @@ Bag RealSense chỉ ghi trong lượt được yêu cầu, tại `experiments/lo
 ### G0 — kiểm tra ghi nhận
 
 1. Chạy ở `dry_run`, giữ khóa chuyển động.
-2. Kiểm tra thông tin phiên bản, timestamp, sync marker, frame, stage timing, `/odom`, lệnh 0 và khả năng mở lại CSV/bag.
-3. Chỉ bật bag test nếu cần kiểm tra recorder và dung lượng.
-4. Dùng ít nhất hai mốc sync trong video ngoài để xem offset/drift.
+2. Trong lượt G0 ít nhất 30 giây, thử STOP, THEO DÕI, làm mất dấu mục tiêu và kiểm tra depth không hợp lệ; đánh dấu từng mốc trên giao diện.
+3. Đánh dấu ít nhất hai sync marker theo video ngoài, rồi kết thúc để ứng dụng mở đọc lại bag RGB-D.
+4. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag và các lệnh không publish chuyển động đều đạt kiểm tra.
 
 ```bash
 cd /home/hung1/robot_mir
 export ROBOT_IP=192.168.12.20
 export MIR_CONTROL_MODE=dry_run
 export EXPERIMENT_LOGGING=1
-export EXPERIMENT_RECORD_RGBD=0
+export EXPERIMENT_RECORD_RGBD=1
 ./run_mir.sh
 ```
 
+Bag G0 là bắt buộc để xác nhận recorder và khả năng đọc lại, nhưng chỉ ghi trong lượt G0 đã bắt đầu. Với G1, khởi động lại ứng dụng ở `live`; không cần RGB-D bag.
+
 ### G1 — kiểm tra MiR tốc độ thấp
 
-Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Nhập tốc độ, tải, sàn và pin. Bag RGB-D không cần bật cho G1. Mở khóa chuyển động chỉ trong lượt, kiểm tra `/cmd_vel` với `/odom`, phát lệnh dừng rồi kết thúc lượt.
+Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 không quá 0,10 m/s; nhập tải, sàn, firmware và pin. Bag RGB-D không cần bật cho G1. Mở khóa chuyển động chỉ trong lượt, kiểm tra `/cmd_vel` với `/odom`, phát lệnh dừng rồi kết thúc lượt.
 
 ### G2 — pilot
 

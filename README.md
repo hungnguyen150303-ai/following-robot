@@ -439,13 +439,13 @@ Giao diện hiện hành là **HƯỚNG DẪN ĐO — NGHIÊN CỨU A–D**. Là
 export ROBOT_IP=192.168.12.20
 export MIR_CONTROL_MODE=dry_run
 export EXPERIMENT_LOGGING=1
-export EXPERIMENT_RECORD_RGBD=0
+export EXPERIMENT_RECORD_RGBD=1
 ./run_mir.sh
 ```
 
-Một lượt chỉ tạo thư mục log sau khi bấm bắt đầu. Dữ liệu nằm trong `experiments/logs/four_studies/<run_id>/`; bag RGB-D chỉ ghi trong lượt được yêu cầu, không ghi nền khi chờ. Nếu logger không tạo được thư mục, ứng dụng sẽ chặn bắt đầu lượt. Sau khi ghi, chạy `experiments/scripts/validate_research_run.py` trước khi sử dụng dữ liệu.
+G0 cần bag RGB-D ngắn để thử ghi và mở đọc lại; bag chỉ ghi sau khi bấm bắt đầu G0, không ghi nền khi chờ. Bộ thu tự động hiện lập lịch/kiểm tra tiến độ D tĩnh (36 điểm), D phanh (12 lượt pilot) và B-R0 (12 episode baseline). Mỗi lượt vẫn cần người vận hành bấm bắt đầu; robot luôn khóa đến khi được mở khóa riêng trong lượt live. A0, C và so sánh B-R0/R1/R2 còn khóa theo tình trạng thuật toán trong kế hoạch. Nếu logger không tạo được thư mục, ứng dụng sẽ chặn bắt đầu lượt. Sau khi ghi, chạy `experiments/scripts/validate_research_run.py` trước khi sử dụng dữ liệu.
 
-A đang chờ replay runner, S1/S2 và telemetry tải; B hiện chỉ có R0; C chờ dữ liệu phanh và B1–B3; D đã có collector một phần nhưng chưa hoàn tất so sánh hình học/hiệu chỉnh. G1 chỉ mở sau khi logger xác nhận G0 cùng checksum code/model; pilot cần log G1 có chuyển động, dừng và robot-rest. G3 chưa mở. Các giao diện, log và kết quả E1/C1 cũ là dữ liệu lịch sử, không phải kết quả cho kế hoạch A–D.
+A đang chờ replay runner, S1/S2 và telemetry tải; B hiện chỉ có lịch pilot R0; C chờ dữ liệu phanh và B1–B3; D có lịch tự động pilot nhưng phần phân tích hình học/hiệu chỉnh còn thiếu. G1 chỉ mở sau khi logger xác nhận G0 cùng checksum code/model; pilot cần log G1 có chuyển động, dừng và robot-rest. G3 chưa mở. Các giao diện, log và kết quả E1/C1 cũ là dữ liệu lịch sử, không phải kết quả cho kế hoạch A–D.
 
 Hướng dẫn chi tiết cách chạy và kiểm tra lượt nằm ở [`experiments/README.md`](experiments/README.md). Không dùng analyzer E1 cũ để tạo kết quả paper A–D.
 

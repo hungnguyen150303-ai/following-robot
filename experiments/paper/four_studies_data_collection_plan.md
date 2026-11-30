@@ -120,17 +120,4 @@ logs/<study>_<phase>_<block>_<condition>_<rep>_<run_id>/
 
 Sau mỗi block, mở một bag/video, kiểm tra timestamp, mốc sync, topic thật, độ phủ tham chiếu và ghép frame–command trước khi tháo bố trí. Giữ cả lượt có lỗi hệ thống và kết quả xấu; lượt lặp nhận `run_id` mới, liên kết lượt gốc và ghi lý do.
 
-Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_anchors.csv` có `video_time_s,host_monotonic_ns` (ít nhất hai mốc ở đầu/cuối) và `gap_annotations.csv` có `video_time_s,g_ref_m` cùng datum/phương pháp/độ bất định. Công cụ ánh xạ sẽ ghi `gap_reference_annotated.csv` riêng, giữ nguyên file gốc và báo residual sync. Nếu residual vượt ngưỡng, không ghép chuỗi tham chiếu đó với log.
-
-## 5. Đánh giá trạng thái code sau khi chuẩn bị collector
-
-| Phần | Hiện có | Cần làm trước khi dùng làm dữ liệu chính |
-|---|---|---|
-| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger có monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements; G1/pilot gate đọc log G0/G1 cùng hash code/model | G0 chưa chạy để xác nhận timestamp, sync, bag và overhead; gate chỉ kiểm tra dấu vết log đã khai báo, checkbox an toàn/đồng thuận vẫn là xác nhận người vận hành, không tự kiểm định chất lượng phép đo |
-| A scheduler | S0 tuần tự hiện hữu; stage timing cơ bản đã được ghi | Chưa có replay runner, S1/S2, queue/drop/resource telemetry và công cụ nhãn cue; GUI khóa A pilot cho tới khi đủ các phần này |
-| B reacquisition | R0 hiện hữu gồm latch/10 frame; đã thêm event ReID/identity/resume cơ bản | R1/R2 chưa có; cần xác nhận owner/decoy labels, first motion và quy trình xử lý khi không thấy mặt bằng pilot |
-| C age/braking | P hiện tại | Chưa có giới hạn từ tuổi ảnh/phanh; cần D pilot + ground truth rồi mới cài B1–B3 |
-| D geometry/braking | Đã có form điểm ảnh/g_ref tĩnh, link tới frame bag và script deproject ROI; D_BRAKE là baseline P với event thủ công; metadata ghi tốc độ mục tiêu/tải/sàn/pin | Script hiện tính chuyển đổi danh định cho một điểm; chưa so axial/danh định/hiệu chỉnh, chưa fit mô hình giữ riêng, chưa có detector mặt phẳng; D brake cần kiểm tra tốc độ/tải và sync ngoài |
-| Quy trình app | Tab hướng dẫn A–D; G1 đòi log G0 cùng hash code/model, ≥30 s, frame/timing, lệnh dry-run không publish và ≥2 sync marker; pilot đòi log G1 có dịch chuyển /odom, stop command và robot-rest; bag G0 tùy chọn; D tĩnh giữ riêng placement 1–2/3 | Chưa build/mở app để QA layout hoặc xác nhận camera/robot; điều kiện G0/G1 phải được chạy trên thiết bị; checkbox an toàn/đồng thuận vẫn là xác nhận người vận hành |
-
-Do đó **chưa được xem là sẵn sàng thu kết quả chính**. Hạ tầng ghi và giao diện hướng dẫn đã được viết, nhưng chưa build/chạy để QA và chưa có kết quả G0/G1. Tiếp theo là build khi được yêu cầu, chạy G0 ở chế độ an toàn, kiểm tra bag/timestamp/sync/overhead, rồi mới thu B-R0 và D pilot. A cần replay/S1/S2; C cần D brake pilot, gap tham chiếu và B1–B3 trước khi mở đo live. Không dùng checkbox trong giao diện thay cho kiểm tra kỹ thuật hoặc quy trình lab.
+Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_anchors.csv` có `video_time_s,host_monotonic_ns` (ít nhất hai mốc ở đầu/cuối) và `gap_annotations.csv` có `video_time_s,g_ref_m` cùng datum/phương pháp/độ bất định. Công cụ ánh xạ sẽ ghi `gap_reference_annota
