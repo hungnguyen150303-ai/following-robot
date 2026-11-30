@@ -372,6 +372,7 @@ class ExperimentLogger:
         except Exception as exc:  # Logging must never prevent robot startup.
             self.enabled = False
             print(f"[experiment_logger] disabled: {exc}", file=sys.stderr)
+            self._close_files()
 
         atexit.register(self.close)
 
@@ -431,6 +432,15 @@ class ExperimentLogger:
     def _handle_error(self, exc: Exception) -> None:
         print(f"[experiment_logger] write failed: {exc}", file=sys.stderr)
         self.enabled = False
+        self._close_files()
+
+    def _close_files(self) -> None:
+        for handle in self._files:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self._files.clear()
 
     def log_event(
         self,
@@ -626,6 +636,8 @@ class ExperimentLogger:
         frame_idx: Optional[int] = None,
         source_frame_id: Optional[Any] = None,
         decision_id: str = "",
+        requested_linear_x_mps: Optional[float] = None,
+        requested_angular_z_rps: Optional[float] = None,
     ) -> None:
         if not self.enabled:
             return
@@ -973,6 +985,7 @@ class ExperimentLogger:
             return
         self._closed = True
         if not self.enabled:
+            self._close_files()
             return
         end_time = time.time()
         try:
@@ -1024,11 +1037,7 @@ class ExperimentLogger:
         except Exception as exc:
             print(f"[experiment_logger] finalization failed: {exc}", file=sys.stderr)
         finally:
-            for handle in self._files:
-                try:
-                    handle.close()
-                except Exception:
-                    pass
+            self._close_files()
             self.enabled = False
 
 
