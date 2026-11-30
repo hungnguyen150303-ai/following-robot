@@ -25,14 +25,10 @@ services:
       - ROS_MASTER_URI=http://localhost:11311
       - ROS_IP=
       - ROS_HOSTNAME=
-      - EXPERIMENT_CONFIG=${EXPERIMENT_CONFIG:-runtime_baseline}
-      - EXPERIMENT_SCENARIO=${EXPERIMENT_SCENARIO:-unspecified}
-      - EXPERIMENT_RUN_ID=${EXPERIMENT_RUN_ID:-}
       - EXPERIMENT_LOGGING=${EXPERIMENT_LOGGING:-1}
       - EXPERIMENT_LOG_ROOT=/app/experiments/logs
       - EXPERIMENT_RECORD_RGBD=${EXPERIMENT_RECORD_RGBD:-0}
       - MIR_CONTROL_MODE=${MIR_CONTROL_MODE:-live}
-      - E1_IMPLEMENTED_CONFIGS=${E1_IMPLEMENTED_CONFIGS:-p_original}
     
     # Network mode for ROS communication
     network_mode: host

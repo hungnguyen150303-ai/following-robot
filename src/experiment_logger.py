@@ -254,9 +254,9 @@ class ExperimentLogger:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         requested_root = root or os.environ.get("EXPERIMENT_LOG_ROOT", "/app/experiments/logs")
-        requested_run_id = run_id or os.environ.get("EXPERIMENT_RUN_ID", "")
-        config_name = config_name or os.environ.get("EXPERIMENT_CONFIG", "runtime_baseline")
-        scenario = scenario or os.environ.get("EXPERIMENT_SCENARIO", "unspecified")
+        requested_run_id = run_id or ""
+        config_name = config_name or "runtime_baseline"
+        scenario = scenario or "unspecified"
         control_mode = control_mode or os.environ.get("MIR_CONTROL_MODE", "live")
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1030,4 +1030,34 @@ class ExperimentLogger:
                 except Exception:
                     pass
             self.enabled = False
+
+
+class NullExperimentLogger:
+    """Keep startup metadata in memory without creating an idle-run folder."""
+
+    def __init__(self, metadata: Optional[Dict[str, Any]] = None) -> None:
+        self.metadata: Dict[str, Any] = dict(metadata or {})
+        self.run_id = ""
+        self.run_dir: Optional[Path] = None
+        self.enabled = False
+
+    def update_metadata(self, **values: Any) -> None:
+        self.metadata.update(values)
+
+    def progress_snapshot(self) -> Dict[str, Any]:
+        return {
+            "elapsed_s": 0.0,
+            "frames": 0,
+            "target_frames": 0,
+            "valid_roi_frames": 0,
+            "commands": 0,
+        }
+
+    def close(self, status: str = "process_exit") -> None:
+        return None
+
+    def __getattr__(self, name: str):
+        if name.startswith("log_") or name == "set_frame_context":
+            return lambda *args, **kwargs: None
+        raise AttributeError(name)
 

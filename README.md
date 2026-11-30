@@ -429,37 +429,25 @@ docker exec -it mir_follower_app bash  # Vào container
 
 **Note:** MiR robot SDK không cần cài vì app điều khiển qua ROS topics (`/cmd_vel`) thay vì MiR API.
 
-## 🧪 E1 experiment logging
+## 🧪 Thu dữ liệu thực nghiệm A–D
 
-Mỗi lần chạy app tạo một thư mục riêng trong `experiments/logs/` gồm:
+Giao diện hiện hành là **HƯỚNG DẪN ĐO — NGHIÊN CỨU A–D**. Làm theo thứ tự G0 kiểm tra ghi nhận, G1 kiểm tra MiR tốc độ thấp, G2 pilot rồi G3 đánh giá chính. Kịch bản, chỉ số và phần còn thiếu được ghi tại [`experiments/paper/four_studies_data_collection_plan.md`](experiments/paper/four_studies_data_collection_plan.md).
 
-- `run_metadata.json`: cấu hình, scenario, host, camera và tham số điều khiển;
-- `frames.csv`: một dòng cho mỗi frame RGB-D sau perception và control;
-- `commands.csv`: mọi lệnh vận tốc và cờ lệnh có thực sự được publish;
-- `odometry.csv`: stream `/odom`;
-- `events.jsonl`: sự kiện khởi động và lỗi;
-- các file `summary.*` sau khi chạy analyzer.
-
-Pilot an toàn, không phát `/cmd_vel` tới MiR:
+Để chạy G0, giữ robot ở `dry_run` và dùng lệnh:
 
 ```bash
-export EXPERIMENT_CONFIG=p_original
-export EXPERIMENT_SCENARIO=crossing_01
-export EXPERIMENT_RUN_ID=20261117_p_original_crossing_01
+export ROBOT_IP=192.168.12.20
 export MIR_CONTROL_MODE=dry_run
-docker compose up --build
+export EXPERIMENT_LOGGING=1
+export EXPERIMENT_RECORD_RGBD=0
+./run_mir.sh
 ```
 
-Chỉ dùng `MIR_CONTROL_MODE=live` sau khi kiểm tra `commands.csv` của pilot có
-`published=0`. Cách tổ chức, ghi ROS bag và tạo bảng dùng trong paper nằm ở
-[`experiments/README.md`](experiments/README.md); báo cáo phương pháp nằm ở
-[`experiments/paper/E1_logging_and_sim_real_comparison.md`](experiments/paper/E1_logging_and_sim_real_comparison.md).
+Một lượt chỉ tạo thư mục log sau khi bấm bắt đầu. Dữ liệu nằm trong `experiments/logs/four_studies/<run_id>/`; bag RGB-D chỉ ghi trong lượt được yêu cầu, không ghi nền khi chờ. Nếu logger không tạo được thư mục, ứng dụng sẽ chặn bắt đầu lượt. Sau khi ghi, chạy `experiments/scripts/validate_research_run.py` trước khi sử dụng dữ liệu.
 
-Khi GUI mở, tab **E1 — Hướng dẫn và đo** tự xếp hàng các lượt của cấu hình đã
-triển khai. Đăng ký người cần theo dõi trên hình camera; sau đó giao diện tự
-đếm ngược, hiện từng thao tác, ghi log, kiểm tra độ đủ kỹ thuật và chuyển lượt.
-Không còn nút bắt đầu từng lượt. Có nút dừng phiên tự động để dừng robot khi cần.
-Hiện chỉ `p_original` được triển khai; `p_no_zero` và `p_c1` sẽ không tự chạy.
+A đang chờ replay runner, S1/S2 và telemetry tải; B hiện chỉ có R0; C chờ dữ liệu phanh và B1–B3; D đã có collector một phần nhưng chưa hoàn tất so sánh hình học/hiệu chỉnh. G1 chỉ mở sau khi logger xác nhận G0 cùng checksum code/model; pilot cần log G1 có chuyển động, dừng và robot-rest. G3 chưa mở. Các giao diện, log và kết quả E1/C1 cũ là dữ liệu lịch sử, không phải kết quả cho kế hoạch A–D.
+
+Hướng dẫn chi tiết cách chạy và kiểm tra lượt nằm ở [`experiments/README.md`](experiments/README.md). Không dùng analyzer E1 cũ để tạo kết quả paper A–D.
 
 ## 🐛 Known Issues
 

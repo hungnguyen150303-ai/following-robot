@@ -30,7 +30,7 @@ import actionlib
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PointStamped
-from experiment_logger import ExperimentLogger
+from experiment_logger import ExperimentLogger, NullExperimentLogger
 from c1_range_integrity import C1RangeIntegrityGate, C1_VERSION
 from experiment_protocol import (
     AUTO_MIN_FRAME_RATE_HZ,
@@ -40,6 +40,7 @@ from experiment_protocol import (
     get_configuration,
     get_scenario,
 )
+from research_protocol import SOURCE_VERSION_PATHS
 from research_ui import ResearchPanel
 
 # PyQt5 imports
@@ -137,10 +138,9 @@ print("=" * 70)
 rospy.init_node('mir_follower')
 cmd_vel_pub = rospy.Publisher('/cmd_vel', Twist, queue_size=1)
 
-# Experimental runs are opt-in by configuration but logging is enabled by
-# default.  MIR_CONTROL_MODE=dry_run/pilot/log_only records commands without
-# publishing them to /cmd_vel.
-experiment_config = os.environ.get('EXPERIMENT_CONFIG', 'runtime_baseline')
+# Keep startup/device metadata in memory. A run directory is created only after
+# the operator starts a measurement, so opening the application does not leave
+# empty or unspecified experiment folders.
 experiment_log_root = FilePath(
     os.environ.get('EXPERIMENT_LOG_ROOT', '/app/experiments/logs')
 ) / 'four_studies'
@@ -149,64 +149,51 @@ if control_mode not in {'live', 'dry_run', 'pilot', 'log_only'}:
     print(f"Unknown MIR_CONTROL_MODE={control_mode!r}; falling back to live")
     control_mode = 'live'
 
-# Trial telemetry stays off during startup and between experimental runs.
 experiment_capture_active = False
 research_motion_event_state = {}
-experiment_logger = ExperimentLogger(
-    root=str(experiment_log_root),
-    config_name=experiment_config,
-    scenario=os.environ.get('EXPERIMENT_SCENARIO', 'unspecified'),
-    control_mode=control_mode,
-    metadata={
-        'application': 'Robot MiR — Theo dõi người',
-        'robot_model': 'MiR100',
-        'camera_requested': {
-            'color': '640x480 BGR8',
-            'depth': '640x480 Z16',
-            'fps': CAMERA_FPS,
-            'alignment': 'depth aligned to color',
-            'mount_position': 'rear_edge_centerline',
-            'height_m': CAMERA_HEIGHT_M,
-            'pitch_down_deg': CAMERA_PITCH_DEG,
-            'rear_offset_m': 0.0,
-        },
-        'controller_parameters': {
-            **get_configuration('p_tapered').get('controller', {}),
-            'profile_id': 'p_tapered',
-            'distance_reference': 'RealSense optical center to target ROI point',
-            'desired_camera_distance_m': DESIRED_CAMERA_DISTANCE_M,
-            'robot_length_m': ROBOT_LENGTH_M,
-            'camera_height_m': CAMERA_HEIGHT_M,
-            'camera_pitch_down_deg': CAMERA_PITCH_DEG,
-            'distance_tolerance_m': DISTANCE_TOLERANCE,
-            'distance_tolerance_behavior': (
-                'publish_zero_linear_and_angular_velocity_inside_deadband'
-            ),
-            'minimum_distance_m': MIN_DISTANCE,
-            'distance_history_samples': DISTANCE_SMOOTHING,
-            'command_linear_clip_mps': MAX_SPEED,
-            'effective_linear_cap_mps': 0.35,
-            'command_angular_clip_rps': ANGULAR_SPEED,
-            'roi_valid_range_m': [0.3, 6.0],
-            'empty_roi_value_m': 0.0,
-            'zero_depth_history_policy': 'ignored_by_p_tapered_fail_safe',
-        },
-        'measurement_note': (
-            'distance_smoothed_m is the camera-to-target distance used by the '
-            'controller; front-edge gap is logged separately from deprojected '
-            'geometry. ground_truth_distance_m remains optional for independent annotation.'
-        ),
+experiment_logger = NullExperimentLogger(metadata={
+    'application': 'Robot MiR — Theo dõi người',
+    'robot_model': 'MiR100',
+    'camera_requested': {
+        'color': '640x480 BGR8',
+        'depth': '640x480 Z16',
+        'fps': CAMERA_FPS,
+        'alignment': 'depth aligned to color',
+        'mount_position': 'rear_edge_centerline',
+        'height_m': CAMERA_HEIGHT_M,
+        'pitch_down_deg': CAMERA_PITCH_DEG,
+        'rear_offset_m': 0.0,
     },
-)
-experiment_logger.log_event(
-    'control_policy',
-    'Velocity command policy selected',
-    {'mode': control_mode, 'commands_published': control_mode == 'live'},
-)
-
+    'controller_parameters': {
+        **get_configuration('p_tapered').get('controller', {}),
+        'profile_id': 'p_tapered',
+        'distance_reference': 'RealSense optical center to target ROI point',
+        'desired_camera_distance_m': DESIRED_CAMERA_DISTANCE_M,
+        'robot_length_m': ROBOT_LENGTH_M,
+        'camera_height_m': CAMERA_HEIGHT_M,
+        'camera_pitch_down_deg': CAMERA_PITCH_DEG,
+        'distance_tolerance_m': DISTANCE_TOLERANCE,
+        'distance_tolerance_behavior': (
+            'publish_zero_linear_and_angular_velocity_inside_deadband'
+        ),
+        'minimum_distance_m': MIN_DISTANCE,
+        'distance_history_samples': DISTANCE_SMOOTHING,
+        'command_linear_clip_mps': MAX_SPEED,
+        'effective_linear_cap_mps': 0.35,
+        'command_angular_clip_rps': ANGULAR_SPEED,
+        'roi_valid_range_m': [0.3, 6.0],
+        'empty_roi_value_m': 0.0,
+        'zero_depth_history_policy': 'ignored_by_p_tapered_fail_safe',
+    },
+    'measurement_note': (
+        'distance_smoothed_m is the camera-to-target distance used by the '
+        'controller; front-edge gap is logged separately from deprojected '
+        'geometry. ground_truth_distance_m remains optional for independent annotation.'
+    ),
+})
 
 def start_scenario_logger(run_info):
-    """Switch from the preflight log to one isolated directory per scenario run."""
+    """Create the isolated log directory for one operator-started measurement."""
     global experiment_logger
 
     previous_logger = experiment_logger
@@ -225,7 +212,7 @@ def start_scenario_logger(run_info):
         ):
             if key in previous_logger.metadata:
                 inherited_metadata[key] = previous_logger.metadata[key]
-        previous_logger.close('preflight_replaced_by_scenario')
+        previous_logger.close('idle_logger_replaced')
 
     scenario = get_scenario(run_info['scenario_id'])
     config = get_configuration(run_info['config_id'])
@@ -235,18 +222,7 @@ def start_scenario_logger(run_info):
     run_id = f"{timestamp}_{config['id']}_{scenario['id']}_{variant}_r{repeat_id:02d}"
     project_root = FilePath(__file__).resolve().parents[1]
     source_hashes = {}
-    for relative_path in (
-        'src/main.py',
-        'src/experiment_logger.py',
-        'src/research_ui.py',
-        'src/research_protocol.py',
-        'src/experiment_protocol.py',
-        'src/c1_range_integrity.py',
-        'experiments/scripts/validate_research_run.py',
-        'experiments/scripts/import_gap_reference_annotations.py',
-        'experiments/scripts/process_static_geometry_bag.py',
-        'experiments/paper/four_studies_data_collection_plan.md',
-    ):
+    for relative_path in SOURCE_VERSION_PATHS:
         file_path = project_root / relative_path
         if file_path.is_file():
             digest = hashlib.sha256()
@@ -351,7 +327,6 @@ def start_scenario_logger(run_info):
             if scenario.get('motion_inhibited') else 'published controller command'
         ),
         'ground_truth_ready': bool(run_info.get('ground_truth_ready', False)),
-        'safety_checked': bool(run_info.get('safety_checked', False)),
         'safety_check_source': run_info.get('safety_check_source', ''),
         'live_pilot_completed': bool(run_info.get('live_pilot_completed', False)),
         'participant_height_m': run_info.get('participant_height_m', ''),
@@ -399,7 +374,7 @@ def start_scenario_logger(run_info):
             'Independent continuous camera-to-person ground truth must be annotated/synchronized separately.'
         ),
     })
-    experiment_logger = ExperimentLogger(
+    run_logger = ExperimentLogger(
         root=str(experiment_log_root),
         run_id=run_id,
         config_name=config['id'],
@@ -407,6 +382,11 @@ def start_scenario_logger(run_info):
         control_mode=control_mode,
         metadata=inherited_metadata,
     )
+    if not run_logger.enabled:
+        run_logger.close('logging_start_failed')
+        experiment_logger = NullExperimentLogger(metadata=inherited_metadata)
+        return run_logger
+    experiment_logger = run_logger
     experiment_logger.log_event(
         'scenario_start',
         'Automated protocol started' if run_info.get('auto_sequence') else 'Operator started a protocol run',
@@ -452,25 +432,26 @@ def odometry_callback(message):
         if state and state.get('run_id') == experiment_logger.run_id:
             stop_ns = state.get('stop_command_ns')
             pre_stop_speed = state.get('pre_stop_speed_mps') or 0.0
-            if stop_ns and pre_stop_speed > 0.05:
-                drop_threshold = max(0.02, pre_stop_speed * 0.05)
-                if (
-                    not state.get('brake_start_logged')
-                    and speed_mps <= pre_stop_speed - drop_threshold
-                ):
-                    experiment_logger.log_event(
-                        'brake_start',
-                        'Odometry speed crossed the predeclared deceleration threshold after stop command',
-                        {
-                            'source': 'odom_threshold',
-                            'speed_mps': speed_mps,
-                            'pre_stop_speed_mps': pre_stop_speed,
-                            'drop_threshold_mps': drop_threshold,
-                        },
-                        ros_time_s=rospy.get_time(),
-                        host_monotonic_ns=host_receive_monotonic_ns,
-                    )
-                    state['brake_start_logged'] = True
+            if stop_ns:
+                if pre_stop_speed > 0.05:
+                    drop_threshold = max(0.02, pre_stop_speed * 0.05)
+                    if (
+                        not state.get('brake_start_logged')
+                        and speed_mps <= pre_stop_speed - drop_threshold
+                    ):
+                        experiment_logger.log_event(
+                            'brake_start',
+                            'Odometry speed crossed the predeclared deceleration threshold after stop command',
+                            {
+                                'source': 'odom_threshold',
+                                'speed_mps': speed_mps,
+                                'pre_stop_speed_mps': pre_stop_speed,
+                                'drop_threshold_mps': drop_threshold,
+                            },
+                            ros_time_s=rospy.get_time(),
+                            host_monotonic_ns=host_receive_monotonic_ns,
+                        )
+                        state['brake_start_logged'] = True
                 if speed_mps <= 0.02 and angular_speed_rps <= 0.02:
                     if state.get('rest_since_ns') is None:
                         state['rest_since_ns'] = host_receive_monotonic_ns
@@ -1144,9 +1125,9 @@ class MainWindow(QMainWindow):
                     os.environ.get('EXPERIMENT_LOG_ROOT', '/app/experiments/logs')
                 ) / 'four_studies' / '_sessions'
                 sessions_dir.mkdir(parents=True, exist_ok=True)
+                run_name = experiment_logger.run_id or time.strftime('%Y%m%d_%H%M%S')
                 rgbd_recording_path = str(
-                    sessions_dir
-                    / f"realsense_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.bag"
+                    sessions_dir / f"realsense_{run_name}.bag"
                 )
                 rgbd_recorder = rs.recorder(rgbd_recording_path, profile.get_device())
             os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '1'
@@ -1166,6 +1147,13 @@ class MainWindow(QMainWindow):
             os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
             os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
             run_info['rgbd_capture_active'] = False
+            if rgbd_recorder is not None:
+                try:
+                    rgbd_recorder.pause()
+                except Exception as pause_exc:
+                    rospy.logerr('Could not close failed RealSense recording: %s', pause_exc)
+                finally:
+                    rgbd_recorder = None
             rospy.logerr('Could not start RealSense recording: %s', exc)
             return False
 
@@ -1230,7 +1218,14 @@ class MainWindow(QMainWindow):
                 'E1 live chưa sẵn sàng: cần chế độ live, C1 đã khóa, đủ 45 replay và robot không đang chạy tác vụ khác.'
             )
             return
+        logger = start_scenario_logger(run_info)
+        if not logger.enabled:
+            self.experiment_panel.fail_current_run_start(
+                'Không tạo được thư mục log. Kiểm tra quyền ghi, dung lượng ổ và EXPERIMENT_LOGGING=1.'
+            )
+            return
         if not self._start_rgbd_recording(run_info):
+            logger.close('rgbd_start_failed')
             QMessageBox.critical(
                 self,
                 'Không thể bắt đầu ghi RGB-D',
@@ -1241,7 +1236,6 @@ class MainWindow(QMainWindow):
                 'Không mở được rosbag RGB-D; lượt này chưa bắt đầu.'
             )
             return
-        logger = start_scenario_logger(run_info)
         if run_info.get('rgbd_capture_active'):
             logger.update_metadata(rgbd_recording={
                 'requested': True,
@@ -1714,23 +1708,9 @@ class MainWindow(QMainWindow):
             final_status = 'scenario_completed'
         experiment_logger.close(final_status)
         experiment_capture_active = False
-        analyzer_path = FilePath(__file__).resolve().parents[1] / 'experiments' / 'scripts' / 'analyze_run.py'
-        try:
-            subprocess.run(
-                [sys.executable, str(analyzer_path), str(run_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.experiment_panel.status_label.setText(
-                f"Đã lưu nhật ký và tạo bản tổng hợp: {run_dir}"
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            rospy.logwarn("Could not generate E1 summary for %s: %s", run_dir, exc)
-            self.experiment_panel.status_label.setText(
-                f"Đã lưu nhật ký; chưa tạo được bản tổng hợp. Thư mục: {run_dir}"
-            )
+        self.experiment_panel.status_label.setText(
+            f"Đã lưu lượt: {run_dir}. Kiểm tra dữ liệu trước khi đưa vào phân tích."
+        )
         self.experiment_run_active = False
         self.current_experiment_run_id = None
         self.current_experiment_scenario_id = None

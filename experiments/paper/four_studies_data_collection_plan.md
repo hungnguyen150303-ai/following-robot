@@ -35,7 +35,7 @@ Nếu chỉ có một buổi với MiR: đồng bộ và kiểm tra tĩnh → G1
 - [ ] Phân vai người điều khiển, người giám sát dừng và người ghi mốc/video. B và kịch bản crossing cần người mục tiêu cùng người hỗ trợ.
 - [ ] Chốt khu vực/tuyến được lab duyệt, vùng an toàn và quy trình đồng thuận/quyền sử dụng hình ảnh trước khi thu người tham gia. Giữ nguyên các bảo vệ của MiR; không thử ranh giới va chạm với người.
 - [ ] Đo dung lượng một đoạn bag ngắn, mở lại được bag, kiểm tra topic thật rồi ước lượng dung lượng cả buổi. Kiểm tra dung lượng trước mỗi block.
-- [ ] Hiện còn khoảng **14 GiB trống**; thư mục log cũ chiếm **7,52 GiB** với 14 bag. Chưa thấy USB gắn. Không xóa log cũ; dành ổ lưu trữ đủ dung lượng hoặc bật ghi RGB-D chỉ cho lượt thực sự cần replay.
+- [x] Ngày 2026-11-30, theo yêu cầu người dùng, đã dọn dữ liệu cũ trong `experiments/logs`: 39 mục (220 tệp, khoảng 8,10 GB / 7,54 GiB). Giữ `.gitkeep`, các bảng paper trong `experiments/exports` và kết quả replay trong `experiments/replay_results`. Sau khi dọn, ổ `/` còn khoảng **22 GiB**; thư mục `/media/hung1/New Volume` hiện không phải filesystem USB đã mount. Đo lại dung lượng và bag mẫu trước buổi thu.
 
 ## 3. Thiết kế từng nghiên cứu
 
@@ -126,11 +126,11 @@ Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_an
 
 | Phần | Hiện có | Cần làm trước khi dùng làm dữ liệu chính |
 |---|---|---|
-| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger mới có monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements | G0 chưa chạy để xác nhận timestamp, đồng bộ, dung lượng, chất lượng bag và overhead; checkbox trong GUI là xác nhận của người vận hành, không tự kiểm định |
+| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger có monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements; G1/pilot gate đọc log G0/G1 cùng hash code/model | G0 chưa chạy để xác nhận timestamp, sync, bag và overhead; gate chỉ kiểm tra dấu vết log đã khai báo, checkbox an toàn/đồng thuận vẫn là xác nhận người vận hành, không tự kiểm định chất lượng phép đo |
 | A scheduler | S0 tuần tự hiện hữu; stage timing cơ bản đã được ghi | Chưa có replay runner, S1/S2, queue/drop/resource telemetry và công cụ nhãn cue; GUI khóa A pilot cho tới khi đủ các phần này |
 | B reacquisition | R0 hiện hữu gồm latch/10 frame; đã thêm event ReID/identity/resume cơ bản | R1/R2 chưa có; cần xác nhận owner/decoy labels, first motion và quy trình xử lý khi không thấy mặt bằng pilot |
 | C age/braking | P hiện tại | Chưa có giới hạn từ tuổi ảnh/phanh; cần D pilot + ground truth rồi mới cài B1–B3 |
 | D geometry/braking | Đã có form điểm ảnh/g_ref tĩnh, link tới frame bag và script deproject ROI; D_BRAKE là baseline P với event thủ công; metadata ghi tốc độ mục tiêu/tải/sàn/pin | Script hiện tính chuyển đổi danh định cho một điểm; chưa so axial/danh định/hiệu chỉnh, chưa fit mô hình giữ riêng, chưa có detector mặt phẳng; D brake cần kiểm tra tốc độ/tải và sync ngoài |
-| Quy trình app | Tab hướng dẫn A–D, G0/G1/G2/G3, readiness, session log, event marker, gap sample và D point capture đã có; bag G0 là tùy chọn; D tĩnh tách placement 1–2/3; tab E1/C1 cũ được đánh dấu lịch sử | Chưa build/mở app để QA layout hoặc xác nhận camera/robot; G0/G1 vẫn phải được làm và kiểm tra thực tế |
+| Quy trình app | Tab hướng dẫn A–D; G1 đòi log G0 cùng hash code/model, ≥30 s, frame/timing, lệnh dry-run không publish và ≥2 sync marker; pilot đòi log G1 có dịch chuyển /odom, stop command và robot-rest; bag G0 tùy chọn; D tĩnh giữ riêng placement 1–2/3 | Chưa build/mở app để QA layout hoặc xác nhận camera/robot; điều kiện G0/G1 phải được chạy trên thiết bị; checkbox an toàn/đồng thuận vẫn là xác nhận người vận hành |
 
 Do đó **chưa được xem là sẵn sàng thu kết quả chính**. Hạ tầng ghi và giao diện hướng dẫn đã được viết, nhưng chưa build/chạy để QA và chưa có kết quả G0/G1. Tiếp theo là build khi được yêu cầu, chạy G0 ở chế độ an toàn, kiểm tra bag/timestamp/sync/overhead, rồi mới thu B-R0 và D pilot. A cần replay/S1/S2; C cần D brake pilot, gap tham chiếu và B1–B3 trước khi mở đo live. Không dùng checkbox trong giao diện thay cho kiểm tra kỹ thuật hoặc quy trình lab.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUN_ID="${1:-${EXPERIMENT_RUN_ID:-}}"
+RUN_ID="${1:-}"
 if [[ -z "${RUN_ID}" ]]; then
   echo "Usage: $0 RUN_ID" >&2
   exit 2

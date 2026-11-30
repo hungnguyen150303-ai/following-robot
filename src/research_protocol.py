@@ -1,5 +1,23 @@
 """Operator-facing protocol and readiness map for the four planned MiR studies."""
 
+
+SOURCE_VERSION_PATHS = (
+    "Dockerfile",
+    "docker-compose.yml",
+    "requirements.txt",
+    "run_mir.sh",
+    "src/main.py",
+    "src/experiment_logger.py",
+    "src/research_ui.py",
+    "src/research_protocol.py",
+    "src/experiment_protocol.py",
+    "src/c1_range_integrity.py",
+    "experiments/scripts/validate_research_run.py",
+    "experiments/scripts/import_gap_reference_annotations.py",
+    "experiments/scripts/process_static_geometry_bag.py",
+    "experiments/paper/four_studies_data_collection_plan.md",
+)
+
 STUDIES = {
     "A": {
         "title": "A — Lịch xử lý cử chỉ STOP dưới tải",

@@ -1,5 +1,7 @@
 """Vietnamese operator guide and manual run capture for studies A–D."""
 
+import csv
+import hashlib
 import json
 import math
 import os
@@ -26,7 +28,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from research_protocol import COMMON_PREFLIGHT, STUDIES
+from research_protocol import COMMON_PREFLIGHT, SOURCE_VERSION_PATHS, STUDIES
 
 
 class ResearchPanel(QWidget):
@@ -70,6 +72,7 @@ class ResearchPanel(QWidget):
         super().__init__(parent)
         self._closing = False
         self.control_mode = control_mode
+        self._software_snapshot = self._compute_current_software_snapshot()
         self.run_active = False
         self.run_started_at = None
         self.current_phase_id = ""
@@ -179,7 +182,7 @@ class ResearchPanel(QWidget):
         form = QFormLayout()
         form.addRow("Nghiên cứu:", self.study_combo)
         form.addRow("Giai đoạn:", self.phase_combo)
-        form.addRow("Profile:", self.profile_combo)
+        form.addRow("Cấu hình:", self.profile_combo)
         form.addRow("Điều kiện:", self.condition_combo)
         form.addRow("Block:", self.block_spin)
         form.addRow("Lượt lặp:", self.repeat_spin)
@@ -461,7 +464,7 @@ class ResearchPanel(QWidget):
         is_g1 = phase == "g1"
         is_evaluation = phase == "evaluation"
         g0_bag_requested = is_preflight and self.g0_rgbd_check.isChecked()
-        g0_mode_ok = not is_preflight or self.control_mode != "live"
+        g0_mode_ok = not is_preflight or self.control_mode == "dry_run"
         all_preflight = all(item.isChecked() for item in self.preflight_checks)
         human_study = study_id in {"A", "B"}
         live_profile = study_id in {"A", "B", "D"} and profile_id not in {"D_STATIC"}
@@ -512,17 +515,31 @@ class ResearchPanel(QWidget):
         if is_preflight:
             pilot_supported = True
         preflight_ok = all_preflight or is_preflight
+        g0_verified = self._has_verified_phase_run("preflight")
+        g1_verified = g0_verified and self._has_verified_phase_run("g1")
+        phase_gate_ok = (
+            is_preflight
+            or (is_g1 and g0_verified)
+            or (phase in {"pilot", "evaluation"} and g0_verified and g1_verified)
+        )
         ready = (
             preflight_ok and safety_ok and live_mode_ok and g0_mode_ok
             and brake_metadata_ok and consent_ok
             and reference_ok and sync_ok and recording_ok and pilot_supported
+            and phase_gate_ok
         )
         if is_preflight and g0_bag_requested and not rgbd_enabled:
             reason = "Muốn ghi bag test G0 thì bật EXPERIMENT_RECORD_RGBD trước khi mở ứng dụng; nếu không cần bag, bỏ chọn ô đó."
         elif is_preflight and not g0_mode_ok:
             reason = "G0 yêu cầu MIR_CONTROL_MODE=dry_run để chắc chắn lệnh vận tốc không được phát tới MiR."
         elif is_preflight:
-            reason = "G0 chỉ ghi kiểm tra kỹ thuật; chuyển động vẫn khóa. Bag test là tùy chọn và chỉ ghi sau khi bấm bắt đầu lượt."
+            reason = "G0 cần ít nhất 30 giây, frame, stage timing, lệnh dry-run không publish và hai sync marker; chuyển động vẫn khóa. Bag test là tùy chọn và chỉ ghi sau khi bấm bắt đầu lượt."
+        elif is_g1 and not g0_verified:
+            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run cùng code/model: đủ 30 giây, frame/stage timing, lệnh không publish và hai sync marker trước."
+        elif phase in {"pilot", "evaluation"} and not g0_verified:
+            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run trước khi chuyển sang pilot."
+        elif phase in {"pilot", "evaluation"} and not g1_verified:
+            reason = "Chưa có G1 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất D_BRAKE tốc độ thấp sau G0 trước khi chuyển sang pilot."
         elif is_g1 and not g1_supported:
             reason = "G1 dùng D_BRAKE baseline để kiểm tra MiR; chọn nghiên cứu D và profile D_BRAKE."
         elif is_g1 and not all_preflight:
@@ -639,6 +656,8 @@ class ResearchPanel(QWidget):
         }
 
     def _start_run(self):
+        if not self.start_button.isEnabled():
+            return
         info = self._collect_info()
         if not info["operator_id"]:
             QMessageBox.warning(self, "Thiếu mã", "Nhập mã người vận hành trước khi ghi.")
@@ -836,6 +855,128 @@ class ResearchPanel(QWidget):
 
     def set_run_quality(self, quality):
         self.current_run_quality = quality
+
+    @staticmethod
+    def _hash_file(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _compute_current_software_snapshot(self):
+        project_root = Path(__file__).resolve().parents[1]
+        source_hashes = {}
+        for relative_path in SOURCE_VERSION_PATHS:
+            path = project_root / relative_path
+            if path.is_file():
+                source_hashes[relative_path] = self._hash_file(path)
+        weights_path = project_root / "assets/models/yolo11s.pt"
+        weights_hash = self._hash_file(weights_path) if weights_path.is_file() else ""
+        return {
+            "source_sha256": source_hashes,
+            "source_snapshot_complete": set(source_hashes) == set(SOURCE_VERSION_PATHS),
+            "yolo_weights_sha256": weights_hash,
+        }
+
+    def _matches_current_software(self, metadata):
+        recorded = metadata.get("software_snapshot") or {}
+        recorded_sources = recorded.get("source_sha256") or {}
+        current_sources = self._software_snapshot["source_sha256"]
+        if (
+            not self._software_snapshot["source_snapshot_complete"]
+            or not recorded_sources
+            or recorded_sources != current_sources
+        ):
+            return False
+        current_weights = self._software_snapshot["yolo_weights_sha256"]
+        return bool(current_weights and recorded.get("yolo_weights_sha256") == current_weights)
+
+    @staticmethod
+    def _event_names(run_dir):
+        path = run_dir / "events.csv"
+        try:
+            with path.open(newline="", encoding="utf-8") as handle:
+                return [row.get("event", "") for row in csv.DictReader(handle)]
+        except (OSError, csv.Error):
+            return []
+
+    @staticmethod
+    def _has_measured_translation(run_dir):
+        path = run_dir / "odometry.csv"
+        try:
+            with path.open(newline="", encoding="utf-8") as handle:
+                return any(
+                    abs(float(row.get("linear_x_mps") or 0.0)) > 0.03
+                    for row in csv.DictReader(handle)
+                )
+        except (OSError, csv.Error, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _commands_were_suppressed(run_dir):
+        path = run_dir / "commands.csv"
+        try:
+            with path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            return bool(rows) and all(
+                row.get("published", "").strip().lower() in {"0", "false", "no"}
+                for row in rows
+            )
+        except (OSError, csv.Error):
+            return False
+
+    def _has_verified_phase_run(self, phase):
+        root = Path(os.environ.get("EXPERIMENT_LOG_ROOT", "/app/experiments/logs")) / "four_studies"
+        if not root.is_dir():
+            return False
+        for run_dir in root.iterdir():
+            metadata_path = run_dir / "run_metadata.json"
+            if not run_dir.is_dir() or not metadata_path.is_file():
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if (
+                metadata.get("research_phase") != phase
+                or metadata.get("status") != "scenario_completed"
+                or not self._matches_current_software(metadata)
+            ):
+                continue
+            counts = metadata.get("counts") or {}
+            events = self._event_names(run_dir)
+            try:
+                duration_s = float(metadata.get("duration_s", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                duration_s = 0.0
+            if phase == "preflight":
+                if (
+                    metadata.get("control_mode") == "dry_run"
+                    and duration_s >= 30.0
+                    and counts.get("frames", 0) > 0
+                    and counts.get("commands", 0) > 0
+                    and counts.get("odometry", 0) > 0
+                    and counts.get("stage_timing_rows", 0) > 0
+                    and events.count("sync_marker") >= 2
+                    and self._commands_were_suppressed(run_dir)
+                ):
+                    return True
+            elif phase == "g1":
+                if (
+                    metadata.get("research_study_id") == "D"
+                    and metadata.get("research_profile_id") == "D_BRAKE"
+                    and metadata.get("control_mode") == "live"
+                    and metadata.get("safety_checked")
+                    and counts.get("frames", 0) > 0
+                    and counts.get("commands", 0) > 0
+                    and counts.get("odometry", 0) > 0
+                    and "stop_command" in events
+                    and "robot_rest" in events
+                    and self._has_measured_translation(run_dir)
+                ):
+                    return True
+        return False
 
     def fail_current_run_start(self, message):
         self.run_active = False
