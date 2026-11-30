@@ -79,9 +79,38 @@ def _container_memory_limit_bytes() -> Optional[int]:
 class ExperimentLogger:
     """Write one self-contained directory for one application run."""
 
+    EVENT_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "event",
+        "message", "data_json",
+    ]
+    STAGE_TIMING_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "ros_time_s", "host_monotonic_ns",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "stage",
+        "stage_status", "start_monotonic_ns", "end_monotonic_ns", "duration_ms",
+        "queue_wait_ms", "timestamp_domain", "note",
+    ]
+    GAP_REFERENCE_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "g_ref_m",
+        "datum", "method", "quality", "uncertainty_m", "observer_id", "note",
+    ]
+    STUDY_MEASUREMENT_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "study_id",
+        "study_phase", "condition_id", "block_id",
+        "replicate_id", "measurement_type", "distance_index", "placement_index", "g_ref_m",
+        "partition", "pitch_deg", "camera_height_m", "front_offset_m", "pixel_x", "pixel_y",
+        "camera_y_m", "camera_z_m", "target_height_m", "method", "quality",
+        "uncertainty_m", "note",
+    ]
+
     FRAME_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_receive_monotonic_ns",
+        "sensor_clock_domain",
+        "decision_id",
         "ros_time_s",
         "auto_phase_id",
         "frame_idx",
@@ -133,6 +162,10 @@ class ExperimentLogger:
         "ground_truth_distance_m",
         "distance_error_to_ground_truth_m",
         "gate_state",
+        "c1_state",
+        "c1_sample_accepted",
+        "c1_range_delta_m",
+        "c1_allowed_delta_m",
         "gesture_command",
         "is_tracking",
         "is_recognizing",
@@ -141,6 +174,9 @@ class ExperimentLogger:
         "is_rotating",
         "controller_profile_id",
         "distance_sample_valid",
+        "controller_input_distance_m",
+        "controller_input_state",
+        "controller_zero_fallback_used",
         "controller_requested_linear_x_mps",
         "controller_rate_limited_linear_x_mps",
         "controller_angular_z_rps",
@@ -164,8 +200,14 @@ class ExperimentLogger:
     COMMAND_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_monotonic_ns",
+        "frame_idx",
+        "source_frame_id",
+        "decision_id",
         "ros_time_s",
         "auto_phase_id",
+        "requested_linear_x_mps",
+        "requested_angular_z_rps",
         "linear_x_mps",
         "angular_z_rps",
         "published",
@@ -176,6 +218,7 @@ class ExperimentLogger:
     ODOM_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_receive_monotonic_ns",
         "ros_time_s",
         "odom_stamp_s",
         "x_m",
@@ -191,6 +234,7 @@ class ExperimentLogger:
     GROUND_TRUTH_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_monotonic_ns",
         "ros_time_s",
         "frame_idx",
         "robot_person_separation_m",
@@ -238,6 +282,7 @@ class ExperimentLogger:
         self._lock = threading.RLock()
         self._closed = False
         self._last_frame_time: Optional[float] = None
+        self._last_frame_receive_monotonic_ns: Optional[int] = None
         self._latest_odom: Dict[str, Any] = {}
         self._frame_count = 0
         self._target_frame_count = 0
@@ -248,7 +293,12 @@ class ExperimentLogger:
         self._published_nonzero_command_count = 0
         self._odom_count = 0
         self._event_count = 0
+        self._event_counts: Dict[str, int] = {}
         self._ground_truth_count = 0
+        self._stage_timing_count = 0
+        self._gap_reference_count = 0
+        self._study_measurement_count = 0
+        self._latest_frame_context: Dict[str, Any] = {}
         self._last_auto_target_present: Optional[bool] = None
         self._last_auto_target_id: Optional[str] = None
         self._target_loss_started_unix: Optional[float] = None
@@ -275,13 +325,25 @@ class ExperimentLogger:
             self._frame_file, self._frame_writer = self._open_csv("frames.csv", self.FRAME_FIELDS)
             self._command_file, self._command_writer = self._open_csv("commands.csv", self.COMMAND_FIELDS)
             self._odom_file, self._odom_writer = self._open_csv("odometry.csv", self.ODOM_FIELDS)
+            self._event_csv_file, self._event_csv_writer = self._open_csv(
+                "events.csv", self.EVENT_FIELDS
+            )
+            self._stage_timing_file, self._stage_timing_writer = self._open_csv(
+                "stage_timing.csv", self.STAGE_TIMING_FIELDS
+            )
+            self._gap_reference_file, self._gap_reference_writer = self._open_csv(
+                "gap_reference.csv", self.GAP_REFERENCE_FIELDS
+            )
+            self._study_measurement_file, self._study_measurement_writer = self._open_csv(
+                "study_measurements.csv", self.STUDY_MEASUREMENT_FIELDS
+            )
             self._event_file = self.run_dir / "events.jsonl"
             self._event_handle = self._event_file.open("a", encoding="utf-8", buffering=1)
             self._files.append(self._event_handle)
             self._create_run_templates()
 
             self.metadata: Dict[str, Any] = {
-                "schema_version": 3,
+                "schema_version": 4,
                 "run_id": self.run_id,
                 "config_name": self.config_name,
                 "scenario": self.scenario,
@@ -348,11 +410,13 @@ class ExperimentLogger:
     def _write_metadata(self) -> None:
         metadata_path = self.run_dir / "run_metadata.json"
         temporary_path = self.run_dir / "run_metadata.json.tmp"
-        temporary_path.write_text(
-            json.dumps(self.metadata, ensure_ascii=False, indent=2, default=str) + "\n",
-            encoding="utf-8",
-        )
+        serialized = json.dumps(self.metadata, ensure_ascii=False, indent=2, default=str) + "\n"
+        temporary_path.write_text(serialized, encoding="utf-8")
         temporary_path.replace(metadata_path)
+        manifest_path = self.run_dir / "manifest.json"
+        manifest_temporary = self.run_dir / "manifest.json.tmp"
+        manifest_temporary.write_text(serialized, encoding="utf-8")
+        manifest_temporary.replace(manifest_path)
 
     def update_metadata(self, **values: Any) -> None:
         if not self.enabled:
@@ -368,12 +432,40 @@ class ExperimentLogger:
         print(f"[experiment_logger] write failed: {exc}", file=sys.stderr)
         self.enabled = False
 
-    def log_event(self, event: str, message: str = "", data: Optional[Dict[str, Any]] = None) -> None:
+    def log_event(
+        self,
+        event: str,
+        message: str = "",
+        data: Optional[Dict[str, Any]] = None,
+        *,
+        ros_time_s: Optional[float] = None,
+        frame_idx: Optional[int] = None,
+        source_frame_id: Optional[Any] = None,
+        decision_id: str = "",
+        requested_linear_x_mps: Optional[float] = None,
+        requested_angular_z_rps: Optional[float] = None,
+        host_monotonic_ns: Optional[int] = None,
+    ) -> None:
         if not self.enabled:
             return
+        now = time.time()
+        mono_ns = int(host_monotonic_ns or time.monotonic_ns())
+        context = self._latest_frame_context
+        frame_idx = frame_idx if frame_idx is not None else context.get("frame_idx")
+        source_frame_id = (
+            source_frame_id if source_frame_id is not None
+            else context.get("source_frame_id", "")
+        )
+        decision_id = decision_id or context.get("decision_id", "")
         record = {
-            "wall_time_utc": _utc_iso(),
-            "wall_time_unix": time.time(),
+            "wall_time_utc": _utc_iso(now),
+            "wall_time_unix": now,
+            "host_monotonic_ns": mono_ns,
+            "ros_time_s": _as_float(ros_time_s),
+            "run_id": self.run_id,
+            "frame_idx": "" if frame_idx is None else frame_idx,
+            "source_frame_id": "" if source_frame_id is None else source_frame_id,
+            "decision_id": decision_id,
             "event": event,
             "message": message,
             "data": data or {},
@@ -381,7 +473,144 @@ class ExperimentLogger:
         with self._lock:
             try:
                 self._event_handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                self._event_csv_writer.writerow({
+                    "wall_time_utc": record["wall_time_utc"],
+                    "wall_time_unix": now,
+                    "host_monotonic_ns": mono_ns,
+                    "ros_time_s": record["ros_time_s"],
+                    "run_id": self.run_id,
+                    "frame_idx": record["frame_idx"],
+                    "source_frame_id": record["source_frame_id"],
+                    "decision_id": decision_id,
+                    "event": event,
+                    "message": message,
+                    "data_json": json.dumps(data or {}, ensure_ascii=False, default=str),
+                })
                 self._event_count += 1
+                self._event_counts[event] = self._event_counts.get(event, 0) + 1
+            except Exception as exc:
+                self._handle_error(exc)
+
+    def set_frame_context(
+        self,
+        frame_idx: Optional[int],
+        source_frame_id: Optional[Any],
+        decision_id: str,
+    ) -> None:
+        self._latest_frame_context = {
+            "frame_idx": "" if frame_idx is None else frame_idx,
+            "source_frame_id": "" if source_frame_id is None else source_frame_id,
+            "decision_id": decision_id or "",
+        }
+
+    def log_stage_timing(
+        self,
+        stage: str,
+        start_monotonic_ns: int,
+        end_monotonic_ns: int,
+        *,
+        stage_status: str = "completed",
+        queue_wait_ms: Optional[float] = None,
+        timestamp_domain: str = "host_monotonic",
+        note: str = "",
+        ros_time_s: Optional[float] = None,
+        frame_idx: Optional[int] = None,
+        source_frame_id: Optional[Any] = None,
+        decision_id: str = "",
+    ) -> None:
+        if not self.enabled:
+            return
+        context = self._latest_frame_context
+        start_ns = int(start_monotonic_ns)
+        end_ns = int(end_monotonic_ns)
+        now = time.time()
+        row = {
+            "wall_time_utc": _utc_iso(now),
+            "wall_time_unix": now,
+            "ros_time_s": _as_float(ros_time_s),
+            "host_monotonic_ns": end_ns,
+            "run_id": self.run_id,
+            "frame_idx": frame_idx if frame_idx is not None else context.get("frame_idx", ""),
+            "source_frame_id": source_frame_id if source_frame_id is not None else context.get("source_frame_id", ""),
+            "decision_id": decision_id or context.get("decision_id", ""),
+            "stage": stage,
+            "stage_status": stage_status,
+            "start_monotonic_ns": start_ns,
+            "end_monotonic_ns": end_ns,
+            "duration_ms": max(0.0, (end_ns - start_ns) / 1_000_000.0),
+            "queue_wait_ms": _as_float(queue_wait_ms),
+            "timestamp_domain": timestamp_domain,
+            "note": note,
+        }
+        with self._lock:
+            try:
+                self._stage_timing_writer.writerow(row)
+                self._stage_timing_count += 1
+            except Exception as exc:
+                self._handle_error(exc)
+
+    def log_gap_reference(
+        self,
+        g_ref_m: Any,
+        *,
+        datum: str = "",
+        method: str = "",
+        quality: str = "valid",
+        uncertainty_m: Any = "",
+        observer_id: str = "",
+        note: str = "",
+        ros_time_s: Optional[float] = None,
+        frame_idx: Optional[int] = None,
+        source_frame_id: Optional[Any] = None,
+        decision_id: str = "",
+    ) -> None:
+        if not self.enabled:
+            return
+        context = self._latest_frame_context
+        now = time.time()
+        row = {
+            "wall_time_utc": _utc_iso(now),
+            "wall_time_unix": now,
+            "host_monotonic_ns": time.monotonic_ns(),
+            "ros_time_s": _as_float(ros_time_s),
+            "run_id": self.run_id,
+            "frame_idx": frame_idx if frame_idx is not None else context.get("frame_idx", ""),
+            "source_frame_id": source_frame_id if source_frame_id is not None else context.get("source_frame_id", ""),
+            "decision_id": decision_id or context.get("decision_id", ""),
+            "g_ref_m": _as_float(g_ref_m),
+            "datum": datum,
+            "method": method,
+            "quality": quality,
+            "uncertainty_m": _as_float(uncertainty_m),
+            "observer_id": observer_id,
+            "note": note,
+        }
+        with self._lock:
+            try:
+                self._gap_reference_writer.writerow(row)
+                self._gap_reference_count += 1
+            except Exception as exc:
+                self._handle_error(exc)
+
+    def log_study_measurement(self, values: Dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        now = time.time()
+        context = self._latest_frame_context
+        row = {
+            "wall_time_utc": _utc_iso(now),
+            "wall_time_unix": now,
+            "host_monotonic_ns": time.monotonic_ns(),
+            "frame_idx": values.get("frame_idx", context.get("frame_idx", "")),
+            "source_frame_id": values.get("source_frame_id", context.get("source_frame_id", "")),
+            "decision_id": values.get("decision_id", context.get("decision_id", "")),
+            "run_id": self.run_id,
+            **values,
+        }
+        with self._lock:
+            try:
+                self._study_measurement_writer.writerow(row)
+                self._study_measurement_count += 1
             except Exception as exc:
                 self._handle_error(exc)
 
@@ -393,15 +622,30 @@ class ExperimentLogger:
         ros_time_s: Optional[float] = None,
         source: str = "controller",
         auto_phase_id: str = "",
+        host_monotonic_ns: Optional[int] = None,
+        frame_idx: Optional[int] = None,
+        source_frame_id: Optional[Any] = None,
+        decision_id: str = "",
     ) -> None:
         if not self.enabled:
             return
         now = time.time()
+        context = self._latest_frame_context
         row = {
             "wall_time_utc": _utc_iso(now),
             "wall_time_unix": now,
+            "host_monotonic_ns": int(host_monotonic_ns or time.monotonic_ns()),
+            "frame_idx": frame_idx if frame_idx is not None else context.get("frame_idx", ""),
+            "source_frame_id": source_frame_id if source_frame_id is not None else context.get("source_frame_id", ""),
+            "decision_id": decision_id or context.get("decision_id", ""),
             "ros_time_s": _as_float(ros_time_s),
             "auto_phase_id": auto_phase_id or "",
+            "requested_linear_x_mps": _as_float(
+                linear_x_mps if requested_linear_x_mps is None else requested_linear_x_mps
+            ),
+            "requested_angular_z_rps": _as_float(
+                angular_z_rps if requested_angular_z_rps is None else requested_angular_z_rps
+            ),
             "linear_x_mps": _as_float(linear_x_mps),
             "angular_z_rps": _as_float(angular_z_rps),
             "published": int(bool(published)),
@@ -435,6 +679,7 @@ class ExperimentLogger:
         source: str = "",
         quality: str = "manual_independent_measurement",
         note: str = "",
+        host_monotonic_ns: Optional[int] = None,
     ) -> None:
         """Persist one independently measured separation marker and its frame link."""
         if not self.enabled:
@@ -443,6 +688,7 @@ class ExperimentLogger:
         row = {
             "wall_time_utc": _utc_iso(now),
             "wall_time_unix": now,
+            "host_monotonic_ns": int(host_monotonic_ns or time.monotonic_ns()),
             "ros_time_s": _as_float(ros_time_s),
             "frame_idx": "" if frame_idx is None else int(frame_idx),
             "robot_person_separation_m": _as_float(robot_person_separation_m),
@@ -458,7 +704,10 @@ class ExperimentLogger:
                 self._event_handle.write(json.dumps({
                     "wall_time_utc": row["wall_time_utc"],
                     "wall_time_unix": now,
+                    "host_monotonic_ns": row["host_monotonic_ns"],
                     "ros_time_s": row["ros_time_s"],
+                    "run_id": self.run_id,
+                    "frame_idx": row["frame_idx"],
                     "event": "ground_truth_sample",
                     "message": "Operator recorded an independent distance marker",
                     "data": {
@@ -470,6 +719,25 @@ class ExperimentLogger:
                         "note": note,
                     },
                 }, ensure_ascii=False, default=str) + "\n")
+                self._event_csv_writer.writerow({
+                    "wall_time_utc": row["wall_time_utc"],
+                    "wall_time_unix": now,
+                    "host_monotonic_ns": row["host_monotonic_ns"],
+                    "ros_time_s": row["ros_time_s"],
+                    "run_id": self.run_id,
+                    "frame_idx": row["frame_idx"],
+                    "source_frame_id": self._latest_frame_context.get("source_frame_id", ""),
+                    "decision_id": self._latest_frame_context.get("decision_id", ""),
+                    "event": "ground_truth_sample",
+                    "message": "Operator recorded an independent distance marker",
+                    "data_json": json.dumps({
+                        "robot_person_separation_m": row["robot_person_separation_m"],
+                        "reference_definition": reference_definition,
+                        "source": source,
+                        "quality": quality,
+                        "note": note,
+                    }, ensure_ascii=False, default=str),
+                })
                 self._event_count += 1
             except Exception as exc:
                 self._handle_error(exc)
@@ -486,6 +754,7 @@ class ExperimentLogger:
         linear_y_mps: float,
         linear_z_mps: float,
         angular_z_rps: float,
+        host_receive_monotonic_ns: Optional[int] = None,
     ) -> None:
         if not self.enabled:
             return
@@ -493,6 +762,7 @@ class ExperimentLogger:
         row = {
             "wall_time_utc": _utc_iso(now),
             "wall_time_unix": now,
+            "host_receive_monotonic_ns": int(host_receive_monotonic_ns or time.monotonic_ns()),
             "ros_time_s": _as_float(ros_time_s),
             "odom_stamp_s": _as_float(odom_stamp_s),
             "x_m": _as_float(x_m),
@@ -534,6 +804,10 @@ class ExperimentLogger:
                 "published_nonzero_command_count": self._published_nonzero_command_count,
                 "odometry": self._odom_count,
                 "ground_truth_samples": self._ground_truth_count,
+                "stage_timing_rows": self._stage_timing_count,
+                "gap_reference_samples": self._gap_reference_count,
+                "study_measurement_rows": self._study_measurement_count,
+                "event_counts": dict(self._event_counts),
                 "target_loss_events": self._target_loss_event_count,
                 "target_reacquisition_events": self._target_reacquisition_event_count,
                 "target_id_change_count": self._target_id_change_count,
@@ -554,10 +828,21 @@ class ExperimentLogger:
         if not self.enabled:
             return
         now = time.time()
-        previous_time = self._last_frame_time
-        frame_period = now - previous_time if previous_time is not None else ""
+        try:
+            receive_monotonic_ns = int(
+                row.get("host_receive_monotonic_ns") or time.monotonic_ns()
+            )
+        except (TypeError, ValueError):
+            receive_monotonic_ns = time.monotonic_ns()
+        previous_monotonic_ns = self._last_frame_receive_monotonic_ns
+        frame_period = (
+            (receive_monotonic_ns - previous_monotonic_ns) / 1_000_000_000.0
+            if previous_monotonic_ns is not None
+            else ""
+        )
         measured_fps = 1.0 / frame_period if frame_period and frame_period > 0 else ""
         self._last_frame_time = now
+        self._last_frame_receive_monotonic_ns = receive_monotonic_ns
         full_row = {
             "wall_time_utc": _utc_iso(now),
             "wall_time_unix": now,
@@ -572,6 +857,11 @@ class ExperimentLogger:
         full_row.setdefault("frame_period_s", _as_float(frame_period))
         full_row.setdefault("measured_fps", _as_float(measured_fps))
         full_row.setdefault("control_mode", self.control_mode)
+        self.set_frame_context(
+            full_row.get("frame_idx"),
+            full_row.get("realsense_frame_number"),
+            full_row.get("decision_id", ""),
+        )
         target_transition = None
         target_id_transition = None
         with self._lock:
@@ -596,7 +886,7 @@ class ExperimentLogger:
                         valid_roi_count = 0
                     if valid_roi_count > 0:
                         self._valid_roi_frame_count += 1
-                if self.metadata.get("auto_sequence"):
+                if self.metadata.get("auto_sequence") or self.metadata.get("research_study_id"):
                     target_present = bool(target_present)
                     in_crossing_action = str(full_row.get("auto_phase_id", "")) == "crossing_start"
                     previous_present = self._last_auto_target_present
@@ -698,6 +988,9 @@ class ExperimentLogger:
                         "odometry": self._odom_count,
                         "events": self._event_count,
                         "ground_truth_samples": self._ground_truth_count,
+                        "stage_timing_rows": self._stage_timing_count,
+                        "gap_reference_samples": self._gap_reference_count,
+                        "study_measurement_rows": self._study_measurement_count,
                         "target_loss_events": self._target_loss_event_count,
                         "target_reacquisition_events": self._target_reacquisition_event_count,
                         "target_id_change_count": self._target_id_change_count,
@@ -713,10 +1006,15 @@ class ExperimentLogger:
                     },
                     "files": [
                         "run_metadata.json",
+                        "manifest.json",
                         "frames.csv",
                         "commands.csv",
                         "odometry.csv",
+                        "events.csv",
                         "events.jsonl",
+                        "stage_timing.csv",
+                        "gap_reference.csv",
+                        "study_measurements.csv",
                         "ground_truth.csv",
                         "operator_notes.md",
                     ],
