@@ -48,6 +48,7 @@ RUN_TIMING_POLICIES = {
         "minimum_moving_odom_samples": 40,
         "maximum_duration_s": 20.0,
         "auto_start_gesture_frames": 10,
+        "gesture_release_before_next_run": True,
     },
     "pilot": {
         "maximum_duration_s": 120.0,
