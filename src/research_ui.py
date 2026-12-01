@@ -90,6 +90,7 @@ class ResearchPanel(QWidget):
         self._software_snapshot = self._compute_current_software_snapshot()
         self.run_active = False
         self.run_started_at = None
+        self._research_run_started_monotonic = None
         self.current_phase_id = ""
         self.collection_stage = "four_studies"
         self.auto_state = "manual"
@@ -117,6 +118,7 @@ class ResearchPanel(QWidget):
         self._g1_last_gesture_command = None
         self._g1_stop_event_logged = False
         self._g1_start_gesture_frames = 0
+        self._g1_start_rearm_required = False
         self._g1_run_started_monotonic = None
         self._g1_last_moving_sample_monotonic = None
         self._g1_moving_duration_s = 0.0
@@ -124,6 +126,7 @@ class ResearchPanel(QWidget):
         self._g1_frame_count = 0
         self._g1_auto_stop_queued = False
         self._g1_auto_timeout = False
+        self._g1_gate_complete = False
         self._latest_odom_speed_mps = None
         self._latest_odom_angular_speed_rps = None
         self._odom_rest_since_monotonic = None
@@ -1056,9 +1059,10 @@ class ResearchPanel(QWidget):
             and study.get("reference_required", False)
         )
         self.safety_check.setVisible(not enabled and phase in {"g1", "pilot", "evaluation"})
-        self.guided_action_label.setVisible(enabled)
-        if enabled:
-            self._update_g0_prompt()
+        self.guided_action_label.setVisible(
+            phase in {"preflight", "g1", "pilot", "evaluation"}
+        )
+        self._update_guided_prompt()
 
     def _update_g0_prompt(self):
         if self.phase_combo.currentData() != "preflight":
@@ -1067,37 +1071,175 @@ class ResearchPanel(QWidget):
             prompt = "G0 đã hoàn tất. Dữ liệu và rosbag đã được lưu; xem thư mục lượt ở bên dưới."
         elif not self.run_active:
             prompt = (
-                "Đăng ký khuôn mặt trước. Khi giao diện báo có owner, giơ 2 ngón THEO DÕI liên tục 10 khung hình để tự bắt đầu G0."
+                "Đăng ký owner trước. Khi giao diện báo có owner, giơ 2 ngón THEO DÕI liên tục 10 frame "
+                "(khoảng 0,3–0,5 giây) để tự bắt đầu G0; rồi hạ tay và làm theo các bước hiện tiếp theo."
             )
         elif self._g0_stop_queued:
             prompt = "Đã đủ thao tác và thời lượng tối thiểu; ứng dụng đang tự dừng và kiểm tra dữ liệu."
         elif "g0_gesture_follow" not in self._g0_auto_events:
-            prompt = "BƯỚC 1/4 — Giơ 2 ngón tay (THEO DÕI) trước camera, giữ đến khi giao diện báo đã ghi nhận."
+            prompt = "BƯỚC 1/4 — Giơ 2 ngón THEO DÕI liên tục 10 frame (khoảng 0,3–0,5 giây); sau đó hạ tay. "
+            prompt += self._g0_time_limit_text()
         elif "g0_gesture_stop" not in self._g0_auto_events:
-            prompt = "BƯỚC 2/4 — Giơ 3 ngón tay (DỪNG) trước camera, giữ đến khi giao diện báo đã ghi nhận."
+            prompt = "BƯỚC 2/4 — Giơ 3 ngón DỪNG liên tục 10 frame (khoảng 0,3–0,5 giây); sau đó hạ tay. "
+            prompt += self._g0_time_limit_text()
         elif "g0_target_loss" not in self._g0_auto_events:
             if self._g0_loss_frames:
                 remaining = max(0, self._g0_loss_frame_threshold - self._g0_loss_frames)
                 prompt = (
                     f"BƯỚC 3/4 — Đang xác nhận mất dấu ({self._g0_loss_frames}/"
                     f"{self._g0_loss_frame_threshold} khung hình liên tiếp; còn {remaining}). "
-                    "Tiếp tục đứng ngoài khung camera."
+                    "Tiếp tục đứng ngoài khung camera. " + self._g0_time_limit_text()
                 )
             else:
-                prompt = "BƯỚC 3/4 — Bước ra khỏi khung camera và chờ giao diện báo đã ghi nhận mất dấu."
+                prompt = "BƯỚC 3/4 — Bước ra khỏi khung camera; chờ đủ 15 frame mất dấu. " + self._g0_time_limit_text()
         elif "g0_target_reacquired" not in self._g0_auto_events:
-            prompt = "BƯỚC 4/4 — Quay lại vị trí trước camera, đứng yên để hệ thống nhận lại đúng owner."
+            prompt = "BƯỚC 4/4 — Quay lại trước camera, đứng yên đến khi hệ thống nhận đúng owner. " + self._g0_time_limit_text()
         else:
             elapsed = max(0.0, time.monotonic() - (self._g0_start_monotonic or time.monotonic()))
             minimum_s = float(RUN_TIMING_POLICIES["preflight"]["minimum_duration_s"])
             remaining_s = max(0, math.ceil(minimum_s - elapsed))
             prompt = (
                 "Đã ghi đủ các thao tác. Đứng yên trước camera trong lúc lưu tiếp dữ liệu; "
-                f"tự kết thúc sau khi đủ tối thiểu {minimum_s:g} giây (còn khoảng {remaining_s} giây)."
+                f"tự kết thúc sau khi đủ tối thiểu {minimum_s:g} giây (còn khoảng {remaining_s} giây). "
+                + self._g0_time_limit_text()
             )
         if prompt != self._g0_last_prompt:
             self.guided_action_label.setText(prompt)
             self._g0_last_prompt = prompt
+
+    def _g0_time_limit_text(self):
+        if not self.run_active or self._g0_start_monotonic is None:
+            return ""
+        maximum = float(RUN_TIMING_POLICIES["preflight"]["maximum_duration_s"])
+        remaining = max(0, math.ceil(maximum - (time.monotonic() - self._g0_start_monotonic)))
+        return f"Giới hạn G0 còn {remaining} giây; hết giờ sẽ lưu là CHƯA ĐẠT."
+
+    def _update_guided_prompt(self):
+        """Show the exact operator action, completion counters, and time left."""
+        phase = self.phase_combo.currentData()
+        if phase == "preflight":
+            self._update_g0_prompt()
+            return
+
+        if phase == "g1":
+            policy = RUN_TIMING_POLICIES["g1"]
+            if not self.run_active:
+                if self._g1_gate_complete:
+                    prompt = "G1 ĐÃ ĐẠT — một lượt hợp lệ là đủ cho cổng G1. Không giơ THEO DÕI để tránh tạo thêm lượt; xem kết quả và chuyển giai đoạn theo hướng dẫn."
+                elif self._g1_start_rearm_required:
+                    prompt = (
+                        "G1 vừa kết thúc. Hạ tay và để cử chỉ về trạng thái nghỉ; "
+                        "ứng dụng chỉ nhận lượt mới sau khi đã thấy trạng thái nghỉ."
+                    )
+                elif not self._g0_owner_registered:
+                    prompt = "BƯỚC 1/2 — Đăng ký owner trên camera; đứng ở vị trí bám thường dùng (xấp xỉ 1,4 m từ tâm camera)."
+                elif not (
+                    self._odom_rest_since_monotonic is not None
+                    and time.monotonic() - self._odom_rest_since_monotonic >= 0.5
+                ):
+                    prompt = "BƯỚC 2/2 — Giữ MiR đứng yên; chờ /odom xác nhận đứng yên liên tục 0,5 giây."
+                elif not self.start_button.isEnabled():
+                    prompt = "Chưa sẵn sàng G1. Xem dòng trạng thái điều kiện ở dưới; không giơ cử chỉ bắt đầu khi chưa báo SẴN SÀNG."
+                else:
+                    required = int(policy["auto_start_gesture_frames"])
+                    prompt = (
+                        f"SẴN SÀNG G1 — Giơ 2 ngón THEO DÕI liên tục {required} frame "
+                        "(khoảng 0,3–0,5 giây) để ghi đúng 1 lượt. Sau khi giao diện báo ĐANG G1, hạ tay."
+                    )
+            elif self._auto_stop_waiting_for_rest:
+                prompt = (
+                    "ĐANG DỪNG G1 — Lệnh vận tốc 0 đã gửi. Đứng yên, không giơ lại cử chỉ; "
+                    "ứng dụng chờ /odom dưới 0,02 m/s trong 0,5 giây rồi tự đóng lượt."
+                )
+            else:
+                elapsed = max(0.0, time.monotonic() - (self._g1_run_started_monotonic or time.monotonic()))
+                maximum = float(policy["maximum_duration_s"])
+                left = max(0, math.ceil(maximum - elapsed))
+                movement = min(float(policy["moving_duration_s"]), self._g1_moving_duration_s)
+                frames = min(int(policy["minimum_frames"]), self._g1_frame_count)
+                odom = min(int(policy["minimum_moving_odom_samples"]), self._g1_moving_odom_samples)
+                prompt = (
+                    "ĐANG GHI G1 — Bước chậm ra xa camera 1–2 bước theo đường thẳng để MiR bám tới; "
+                    "dừng bước khi giao diện báo đang dừng. Không đi ngang qua đầu robot.\n"
+                    f"Tiến độ tự dừng: chuyển động {movement:.1f}/{policy['moving_duration_s']:.1f} giây; "
+                    f"camera {frames}/{policy['minimum_frames']} frame; /odom {odom}/{policy['minimum_moving_odom_samples']} mẫu.\n"
+                    f"Còn tối đa {left} giây. Đủ cả 3 điều kiện thì dừng sớm; hết 20 giây khi thiếu mẫu sẽ lưu CHƯA ĐẠT."
+                )
+            self.guided_action_label.setText(prompt)
+            return
+
+        if phase == "pilot":
+            study = self.study_combo.currentData() or "A"
+            profile = self.profile_combo.currentData() or ""
+            condition = self.condition_combo.currentData() or ""
+            policy = RUN_TIMING_POLICIES["pilot"]
+            campaign = (
+                "D_STATIC" if study == "D" and condition == "static_geometry"
+                else "D_BRAKE" if study == "D" and profile == "D_BRAKE"
+                else "B_R0" if study == "B" and profile == "R0"
+                else ""
+            )
+            maximum = float(policy.get("study_maximum_duration_s", {}).get(campaign, policy["maximum_duration_s"]))
+            run_started = self._research_run_started_monotonic
+            remaining = max(0, math.ceil(maximum - (time.monotonic() - run_started))) if self.run_active and run_started else int(maximum)
+            if study == "B" and profile == "R0" and condition == "no_occlusion":
+                target_frames = self._b_no_occlusion_target_frames
+                seconds = float(policy["no_occlusion_duration_s"])
+                if self.run_active and self._b_no_occlusion_start_at is not None:
+                    seconds_left = max(0, math.ceil(seconds - (time.monotonic() - self._b_no_occlusion_start_at)))
+                else:
+                    seconds_left = int(seconds)
+                prompt = (
+                    ("BƯỚC 1 — Khi giao diện báo SẴN SÀNG, nhấn Bắt đầu lượt. " if not self.run_active else "")
+                    + "B-R0 ĐỐI CHỨNG KHÔNG CHE — Đứng yên trong khung hình, không có người/vật cắt ngang. "
+                    f"Giữ điều kiện ít nhất {seconds:g} giây và {policy['minimum_no_occlusion_target_frames']} frame mục tiêu. "
+                    f"Tiến độ frame: {target_frames}/{policy['minimum_no_occlusion_target_frames']}; "
+                    f"còn {seconds_left} giây tối thiểu. Giới hạn lượt {remaining} giây; đủ điều kiện sẽ tự dừng."
+                )
+            elif study == "B" and profile == "R0":
+                reacq_left = None
+                if self._b_reacquisition_complete_at is not None:
+                    reacq_left = max(0, math.ceil(float(policy["post_reacquisition_s"]) - (time.monotonic() - self._b_reacquisition_complete_at)))
+                prompt = (
+                    ("BƯỚC 1 — Khi giao diện báo SẴN SÀNG, nhấn Bắt đầu lượt. " if not self.run_active else "")
+                    + "B-R0 CHE KHUẤT — Theo thứ tự đang hiện trên lịch: owner đứng ổn định, người hỗ trợ che/cắt ngang, "
+                    "rồi để owner xuất hiện lại; đánh dấu mốc theo video nếu được yêu cầu. "
+                    f"Sau khi đúng owner ổn định 10 frame, ứng dụng đếm {policy['post_reacquisition_s']:g} giây rồi tự dừng. "
+                    + (f"Còn {reacq_left} giây trước khi đóng. " if reacq_left is not None else "")
+                    + f"Giới hạn lượt {remaining} giây; hết hạn sẽ lưu CHƯA ĐẠT."
+                )
+            elif study == "D" and condition == "static_geometry":
+                task = self.current_schedule_trial or (self.research_session.current_task() if self.research_session else None) or {}
+                done = int(task.get("point_cursor", 0))
+                required = int(task.get("required_measurements", policy["d_static_required_points_per_trial"]))
+                prompt = (
+                    ("BƯỚC 1 — Bắt đầu lượt trong lịch D tĩnh. " if not self.run_active else "")
+                    + "D TĨNH — Không cần giữ một cử chỉ. Với từng điểm: đặt mục tiêu đúng vị trí, "
+                    "nhập g_ref độc lập, bấm vào điểm đánh dấu trên ảnh để chọn pixel, rồi bấm Ghi điểm. "
+                    f"Tiến độ lượt {done}/{required} điểm; đủ điểm sẽ tự chuyển ma trận. Còn tối đa {remaining} giây."
+                )
+            elif study == "D" and profile == "D_BRAKE":
+                prompt = (
+                    ("BƯỚC 1 — Khi đã sẵn sàng khu vực, nhấn Bắt đầu lượt D phanh. " if not self.run_active else "")
+                    + "D PHANH — Làm theo thứ tự trên lịch; cho MiR chạy ổn định ở trần tốc độ của lượt, "
+                    "đánh dấu stop_command một lần, rồi đứng yên. /odom tự ghi brake_start và robot_rest; "
+                    f"đến robot_rest lượt tự đóng. Còn tối đa {remaining} giây; hết hạn thiếu mốc sẽ lưu CHƯA ĐẠT."
+                )
+            else:
+                prompt = (
+                    "KỊCH BẢN ĐANG KHÓA — Chưa thu lượt này. Xem lý do khóa ở trạng thái bên dưới."
+                    if not self.start_button.isEnabled() and not self.run_active else
+                    f"Làm theo từng bước trong Quy trình phía trên. Còn tối đa {remaining} giây; "
+                    "đủ mốc sự kiện sẽ tự đóng, quá hạn sẽ lưu CHƯA ĐẠT."
+                )
+            self.guided_action_label.setText(prompt)
+            return
+
+        if phase == "evaluation":
+            self.guided_action_label.setText(
+                "G3 CHƯA MỞ — Chưa thu dữ liệu đánh giá chính. Hoàn thành pilot, khóa cấu hình và cỡ mẫu theo kế hoạch trước. "
+                f"Giới hạn lượt khi được mở là {RUN_TIMING_POLICIES['evaluation']['maximum_duration_s']:g} giây; timeout không được tính là đạt."
+            )
 
     def _auto_mark_g0_event(self, event_name, details=None):
         if event_name in self._g0_auto_events:
@@ -1210,6 +1352,12 @@ class ResearchPanel(QWidget):
             self._g1_start_gesture_frames = 0
             return
         normalized = str(gesture_command or "").strip().lower()
+        if self._g1_start_rearm_required:
+            self._g1_start_gesture_frames = 0
+            if normalized != "follow":
+                self._g1_start_rearm_required = False
+                self._update_guided_prompt()
+            return
         if normalized == "follow":
             self._g1_start_gesture_frames += 1
             required = RUN_TIMING_POLICIES["g1"]["auto_start_gesture_frames"]
@@ -1297,6 +1445,7 @@ class ResearchPanel(QWidget):
             f"{reason}; đã gửi lệnh 0 và đang chờ /odom xác nhận đứng yên."
             if self.control_mode == "live" else f"{reason}; đang đóng và lưu lượt."
         )
+        self._update_guided_prompt()
         if self.control_mode != "live":
             QTimer.singleShot(0, self._stop_run)
 
@@ -1456,9 +1605,9 @@ class ResearchPanel(QWidget):
             procedure = "\n".join((
                 "1. Ứng dụng đã tự chọn D_BRAKE, MiR100-01, sàn cố định và tải thêm 0 kg. Giữ hành lang trống, dừng vật lý trong tầm với.",
                 "2. Đăng ký khuôn mặt trong ứng dụng LIVE; chờ giao diện báo có owner.",
-                "3. Giữ MiR đứng yên, rồi giơ 2 ngón THEO DÕI liên tục 10 khung hình. G1 tự bắt đầu ghi và cho phép bám theo ở trần tốc độ 0,05 m/s.",
-                "4. G1 tự phát lệnh dừng sau ít nhất 4 giây chuyển động có /odom, tối thiểu 30 frame và 40 mẫu odometry đang chuyển động; không cần giơ lệnh dừng để hoàn tất bình thường.",
-                "5. Sau lệnh dừng, ứng dụng tự chờ /odom xác nhận vận tốc dưới 0,02 m/s trong 0,5 giây rồi đóng lượt. Cử chỉ 3 ngón và nút dừng vật lý vẫn dùng được để dừng sớm.",
+                "3. Đứng ở vị trí bám thường dùng (xấp xỉ 1,4 m từ tâm camera); giữ MiR đứng yên, giơ 2 ngón THEO DÕI liên tục 10 frame (0,3–0,5 giây). Hạ tay ngay khi thấy ĐANG G1. Mỗi cử chỉ chỉ mở một lượt.",
+                "4. Khi giao diện hiện ĐANG G1, bước chậm ra xa camera 1–2 bước theo đường thẳng để MiR bám tới. Ứng dụng đếm tiến độ: 4 giây chuyển động, 30 frame và 40 mẫu /odom; đủ cả ba thì tự dừng.",
+                "5. Sau lệnh dừng, đứng yên; ứng dụng tự chờ /odom xác nhận vận tốc dưới 0,02 m/s trong 0,5 giây rồi đóng lượt. Cử chỉ 3 ngón và nút dừng vật lý vẫn dùng được để dừng sớm.",
                 "6. Nếu không thấy chuyển động, ứng dụng gửi dừng ở giây thứ 20 và giữ lượt ở trạng thái chưa đạt nếu odometry không xác nhận được chuyển động.",
             ))
             prep = "• G1 chỉ xác nhận điều khiển/odometry/an toàn; không phải kết quả D phanh. Pin/firmware không có telemetry sẽ được ghi unknown."
@@ -1470,13 +1619,30 @@ class ResearchPanel(QWidget):
             f"Số liệu chính: {study['metrics']}\n\n"
             "Lượt là đơn vị phân tích; frame chỉ là chuỗi mẫu trong một lượt. Giữ lượt lỗi và kết quả xấu, ghi lý do; không xóa dữ liệu gốc."
         )
-        self.metrics_label.setText(
-            "<b>Tự ghi trong G0:</b> RGB-D và số frame; gesture; trạng thái có/mất dấu và nhận lại owner; "
-            "depth/đầu vào bộ điều khiển; lệnh yêu cầu và publish; /odom; thời gian UTC, monotonic, ROS; "
-            "stage timing; phiên bản và checksum code/model. G0 là kiểm tra hệ thống, không phải kết quả nghiên cứu."
-            if phase == "preflight"
-            else f"<b>Trạng thái code:</b> {study['ready_note']}"
-        )
+        if phase == "preflight":
+            guide_metrics = (
+                "<b>Tự ghi trong G0:</b> RGB-D và số frame; gesture; trạng thái có/mất dấu và nhận lại owner; "
+                "depth/đầu vào bộ điều khiển; lệnh yêu cầu và publish; /odom; thời gian UTC, monotonic, ROS; "
+                "stage timing; phiên bản và checksum code/model. G0 là kiểm tra hệ thống, không phải kết quả nghiên cứu."
+            )
+        elif phase == "g1":
+            guide_metrics = (
+                "<b>Điều kiện tự dừng G1:</b> ≥4 giây chuyển động đo bằng /odom + ≥30 frame + ≥40 mẫu /odom khi đang chuyển động. "
+                "Tự dừng khi đủ cả ba; giới hạn 20 giây, thiếu điều kiện thì lưu CHƯA ĐẠT. Chỉ cần 1 lượt G1 hợp lệ."
+            )
+        elif phase == "pilot":
+            guide_metrics = (
+                f"<b>Trần thời gian:</b> tối đa {RUN_TIMING_POLICIES['pilot']['maximum_duration_s']:g} giây cho pilot chưa có giới hạn riêng; "
+                "B-R0 tối đa 90 giây, D tĩnh 300 giây, D phanh 30 giây. Hết hạn khi thiếu tiêu chí sẽ lưu CHƯA ĐẠT."
+            )
+        elif phase == "evaluation":
+            guide_metrics = (
+                f"<b>Trần G3:</b> {RUN_TIMING_POLICIES['evaluation']['maximum_duration_s']:g} giây; "
+                "hiện G3 đang khóa đến khi chốt đủ điều kiện đánh giá."
+            )
+        else:
+            guide_metrics = f"<b>Trạng thái code:</b> {study['ready_note']}"
+        self.metrics_label.setText(guide_metrics)
 
         profile_id = self.profile_combo.currentData()
         profile = next((item for item in study["profiles"] if item[0] == profile_id), None)
@@ -1540,6 +1706,7 @@ class ResearchPanel(QWidget):
             pilot_supported = True
         preflight_ok = all_preflight or is_preflight
         g1_verified = g0_verified and self._has_verified_phase_run("g1")
+        self._g1_gate_complete = bool(g1_verified)
         phase_gate_ok = (
             is_preflight
             or (is_g1 and g0_verified)
@@ -1552,6 +1719,7 @@ class ResearchPanel(QWidget):
             and brake_metadata_ok and consent_ok
             and reference_ok and sync_ok and recording_ok and pilot_supported
             and phase_gate_ok
+            and not (is_g1 and g1_verified)
         )
         if is_preflight and not bool(getattr(self, "_storage_ready", False)):
             reason = "Dung lượng trống dưới 2 GiB; ứng dụng tạm chặn G0 để tránh tạo bag dở dang."
@@ -1565,6 +1733,8 @@ class ResearchPanel(QWidget):
             reason = "Sẵn sàng: đăng ký owner rồi giơ 2 ngón THEO DÕI trong 10 khung hình để tự bắt đầu G0."
         elif is_g1 and not g0_verified:
             reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run: đủ 30 giây, frame/stage timing, thao tác tự nhận diện, bag đọc lại được và lệnh không publish."
+        elif is_g1 and g1_verified:
+            reason = "G1 đã có một lượt hợp lệ với đúng snapshot code/model; cổng chỉ cần 1 lượt. Không ghi thêm G1; chuyển sang G2 khi sẵn sàng."
         elif phase in {"pilot", "evaluation"} and not g0_verified:
             reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run trước khi chuyển sang pilot."
         elif phase in {"pilot", "evaluation"} and not g1_verified:
@@ -1640,7 +1810,7 @@ class ResearchPanel(QWidget):
             and self.condition_combo.currentData() == "static_geometry"
         )
         self.point_button.setEnabled(is_static_geometry)
-        self._update_g0_prompt()
+        self._update_guided_prompt()
         self._update_progress(study_id)
         self._update_storage_label()
         self._refresh_schedule_controls()
@@ -1839,6 +2009,7 @@ class ResearchPanel(QWidget):
                 return
         self.run_active = True
         self.run_started_at = time.time()
+        self._research_run_started_monotonic = time.monotonic()
         if info["research_phase"] == "preflight":
             self._g0_auto_events.clear()
             self._g0_target_seen = False
@@ -1858,6 +2029,7 @@ class ResearchPanel(QWidget):
                 self._g1_last_gesture_command = None
                 self._g1_stop_event_logged = False
                 self._g1_start_gesture_frames = 0
+                self._g1_start_rearm_required = True
                 self._g1_run_started_monotonic = time.monotonic()
                 self._g1_last_moving_sample_monotonic = None
                 self._g1_moving_duration_s = 0.0
@@ -1902,7 +2074,7 @@ class ResearchPanel(QWidget):
         self.current_task = dict(info)
         self.motion_inhibit_requested.emit(not auto_start_motion)
         self._geometry_pixel_selected = False
-        self._update_g0_prompt()
+        self._update_guided_prompt()
         self.run_start_requested.emit(info)
         if self.run_active:
             self._set_run_controls(False)
@@ -2093,6 +2265,7 @@ class ResearchPanel(QWidget):
         self.elapsed_label.setText(f"Thời gian: {elapsed // 60:02d}:{elapsed % 60:02d}")
         if not self.run_active:
             return
+        self._update_guided_prompt()
 
         phase = self.phase_combo.currentData()
         study_id = self.study_combo.currentData() or "A"
