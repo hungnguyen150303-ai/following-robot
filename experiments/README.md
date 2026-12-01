@@ -47,7 +47,7 @@ Bag G0 là bắt buộc để xác nhận recorder và khả năng đọc lại,
 
 ### G1 — kiểm tra MiR tốc độ thấp
 
-Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 là 0,05 m/s; ứng dụng tự điền sàn và tải 0 kg, firmware/pin không có telemetry ghi `unknown`. Bag RGB-D không cần bật cho G1. Khi `/odom` xác nhận đứng yên, giơ 2 ngón THEO DÕI liên tục 10 khung hình: ứng dụng tự bắt đầu log và mở bám trong cùng lượt. Ứng dụng tự gửi dừng sau ít nhất 4 giây chuyển động, 30 frame và 40 mẫu `/odom`; sau đó chờ `/odom` xác nhận đứng yên rồi đóng lượt. Cử chỉ 3 ngón DỪNG và nút dừng vật lý vẫn có thể dừng sớm.
+Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 là 0,05 m/s; ứng dụng tự điền sàn và tải 0 kg, firmware/pin không có telemetry ghi `unknown`. Bag RGB-D không cần bật cho G1. Khi `/odom` xác nhận đứng yên, giơ 2 ngón THEO DÕI liên tục 10 frame (khoảng 0,3–0,5 giây): ứng dụng tự bắt đầu log và mở bám. Hạ tay ngay khi giao diện hiện **ĐANG G1**, rồi bước chậm ra xa camera 1–2 bước theo đường thẳng để MiR bám tới. Giao diện đếm tiến độ 4 giây chuyển động, 30 frame và 40 mẫu `/odom`; đủ cả ba thì tự dừng. Sau đó đứng yên để `/odom` xác nhận và tự đóng lượt. Hết 20 giây khi thiếu điều kiện thì lưu chưa đạt. Cổng G1 chỉ cần một lượt hợp lệ; muốn thử lại phải thả cử chỉ về trạng thái nghỉ trước. Cử chỉ 3 ngón DỪNG và nút dừng vật lý vẫn có thể dừng sớm.
 
 ### G2 — pilot
 
