@@ -135,6 +135,7 @@ class ResearchPanel(QWidget):
         self._auto_timeout_reason = ""
         self._b_target_loss_seen = False
         self._b_reacquisition_complete_at = None
+        self._b_reacquisition_source = ""
         self._b_no_occlusion_start_at = None
         self._b_owner_was_present = False
         self._b_no_occlusion_target_frames = 0
@@ -260,6 +261,12 @@ class ResearchPanel(QWidget):
         self.guided_action_label.setStyleSheet(
             "background:#eaf3ff;color:#173b63;border:1px solid #9bbce0;"
             "border-radius:6px;padding:10px;font-size:14px;font-weight:bold"
+        )
+        self.countdown_label = QLabel()
+        self.countdown_label.setWordWrap(True)
+        self.countdown_label.setStyleSheet(
+            "background:#fff4d6;color:#6b4300;border:1px solid #e5bf65;"
+            "border-radius:6px;padding:8px;font-size:14px;font-weight:bold"
         )
         self.metrics_label = QLabel()
         self.metrics_label.setWordWrap(True)
@@ -427,6 +434,7 @@ class ResearchPanel(QWidget):
         guide_layout = QVBoxLayout(guide_box)
         guide_layout.addWidget(self.instructions)
         guide_layout.addWidget(self.guided_action_label)
+        guide_layout.addWidget(self.countdown_label)
         guide_layout.addWidget(self.metrics_label)
         guide_layout.addWidget(self.ready_label)
 
@@ -938,6 +946,8 @@ class ResearchPanel(QWidget):
                 issues.append("Cần hai mốc đồng bộ video ngoài.")
             if task["condition_id"] != "no_occlusion" and "occlusion_start" not in event_names:
                 issues.append("Thiếu mốc occlusion_start; lượt không thể ghép với video ngoài.")
+            if task["condition_id"] == "partial_occlusion" and "occlusion_end" not in event_names:
+                issues.append("Thiếu mốc occlusion_end sau khi người hỗ trợ đi khỏi khung.")
             if task["condition_id"] == "decoy_first" and "decoy_visible" not in event_names:
                 issues.append("Thiếu mốc decoy_visible cho điều kiện decoy xuất hiện trước.")
         report = {
@@ -988,7 +998,7 @@ class ResearchPanel(QWidget):
 
     def _mode_text(self):
         names = {
-            "live": "LIVE — lệnh có thể tới MiR trong lượt G1 đã sẵn sàng.",
+            "live": "LIVE — G0 không publish /cmd_vel; G1 chỉ mở bám sau cử chỉ bắt đầu.",
             "dry_run": "DRY RUN — ghi dữ liệu, không phát lệnh chuyển động.",
             "pilot": "PILOT/DRY RUN — ghi dữ liệu, không phát lệnh chuyển động.",
             "log_only": "LOG ONLY — ghi dữ liệu, không phát lệnh chuyển động.",
@@ -1062,6 +1072,9 @@ class ResearchPanel(QWidget):
         self.guided_action_label.setVisible(
             phase in {"preflight", "g1", "pilot", "evaluation"}
         )
+        self.countdown_label.setVisible(
+            phase in {"preflight", "g1", "pilot", "evaluation"}
+        )
         self._update_guided_prompt()
 
     def _update_g0_prompt(self):
@@ -1117,6 +1130,7 @@ class ResearchPanel(QWidget):
     def _update_guided_prompt(self):
         """Show the exact operator action, completion counters, and time left."""
         phase = self.phase_combo.currentData()
+        self._update_countdown_display(phase)
         if phase == "preflight":
             self._update_g0_prompt()
             return
@@ -1200,11 +1214,33 @@ class ResearchPanel(QWidget):
                 reacq_left = None
                 if self._b_reacquisition_complete_at is not None:
                     reacq_left = max(0, math.ceil(float(policy["post_reacquisition_s"]) - (time.monotonic() - self._b_reacquisition_complete_at)))
+                condition_action = {
+                    "partial_occlusion": (
+                        "Owner đứng yên; người hỗ trợ đi ngang qua trục camera một lần, chỉ che một phần, "
+                        "rồi đi hẳn ra. Không giữ tư thế che theo số giây cố định; khi người hỗ trợ đã đi khỏi khung, "
+                        "chọn mốc Kết thúc che/cắt ngang. Ứng dụng đếm 3 giây rồi tự đóng; owner đứng yên để ghi nhận giữ dấu hay mất dấu tạm thời."
+                    ),
+                    "full_occlusion": (
+                        "Owner đứng yên; người hỗ trợ che kín owner tới khi giao diện báo mất dấu, "
+                        "sau đó đi ra để owner hiện lại. Owner đứng yên cho tới khi nhận lại ổn định."
+                    ),
+                    "decoy_first": (
+                        "Owner đứng yên phía sau vùng che; người hỗ trợ/decoy xuất hiện trước, "
+                        "rồi rời đường nhìn để owner xuất hiện lại. Không để MiR chạy theo decoy; "
+                        "giám sát dừng nếu robot hướng theo sai người."
+                    ),
+                }.get(
+                    condition,
+                    "Owner đứng yên; người hỗ trợ thực hiện tình huống theo lịch rồi rời vùng nhìn.",
+                )
                 prompt = (
                     ("BƯỚC 1 — Khi giao diện báo SẴN SÀNG, nhấn Bắt đầu lượt. " if not self.run_active else "")
-                    + "B-R0 CHE KHUẤT — Theo thứ tự đang hiện trên lịch: owner đứng ổn định, người hỗ trợ che/cắt ngang, "
-                    "rồi để owner xuất hiện lại; đánh dấu mốc theo video nếu được yêu cầu. "
-                    f"Sau khi đúng owner ổn định 10 frame, ứng dụng đếm {policy['post_reacquisition_s']:g} giây rồi tự dừng. "
+                    + f"B-R0 — {condition_action} "
+                    + (
+                        f"Đã đánh dấu kết thúc lượt đi ngang; ứng dụng đếm {policy['post_reacquisition_s']:g} giây rồi tự dừng. "
+                        if condition == "partial_occlusion" and self._b_reacquisition_source == "operator_occlusion_end"
+                        else f"Khi owner được nhận lại ổn định 10 frame, ứng dụng đếm {policy['post_reacquisition_s']:g} giây rồi tự dừng. "
+                    )
                     + (f"Còn {reacq_left} giây trước khi đóng. " if reacq_left is not None else "")
                     + f"Giới hạn lượt {remaining} giây; hết hạn sẽ lưu CHƯA ĐẠT."
                 )
@@ -1240,6 +1276,133 @@ class ResearchPanel(QWidget):
                 "G3 CHƯA MỞ — Chưa thu dữ liệu đánh giá chính. Hoàn thành pilot, khóa cấu hình và cỡ mẫu theo kế hoạch trước. "
                 f"Giới hạn lượt khi được mở là {RUN_TIMING_POLICIES['evaluation']['maximum_duration_s']:g} giây; timeout không được tính là đạt."
             )
+
+    @staticmethod
+    def _format_countdown(seconds):
+        seconds = max(0, int(seconds))
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    def _update_countdown_display(self, phase):
+        """Keep the stop criteria and remaining time prominent in the guide."""
+        if not hasattr(self, "countdown_label"):
+            return
+        policy = RUN_TIMING_POLICIES.get(phase, {})
+        elapsed = max(
+            0.0,
+            time.monotonic() - self._research_run_started_monotonic,
+        ) if self.run_active and self._research_run_started_monotonic else 0.0
+
+        if phase == "preflight":
+            maximum = float(policy.get("maximum_duration_s", 120.0))
+            maximum_left = max(0, math.ceil(maximum - elapsed))
+            actions_complete = {
+                "g0_gesture_follow", "g0_gesture_stop",
+                "g0_target_loss", "g0_target_reacquired",
+            }.issubset(self._g0_auto_events)
+            if not self.run_active:
+                text = (
+                    "G0: tự kết thúc khi đủ 4 thao tác + 30 giây + 150 frame. "
+                    f"Giới hạn {self._format_countdown(maximum)} kể từ lúc bắt đầu."
+                )
+            elif actions_complete:
+                minimum_left = max(0, math.ceil(float(policy["minimum_duration_s"]) - elapsed))
+                text = (
+                    f"G0 — CÒN {self._format_countdown(minimum_left)} tới mốc tối thiểu 00:30; "
+                    f"giới hạn tuyệt đối còn {self._format_countdown(maximum_left)}. "
+                    "Đủ thời gian và frame thì tự lưu/đóng; hết 02:00 thiếu bước là CHƯA ĐẠT."
+                )
+            else:
+                text = (
+                    f"G0 — GIỚI HẠN CÒN {self._format_countdown(maximum_left)}. "
+                    "Tự kết thúc khi đủ 4 thao tác + 30 giây + 150 frame; hết giờ thiếu điều kiện là CHƯA ĐẠT."
+                )
+        elif phase == "g1":
+            maximum = float(policy.get("maximum_duration_s", 20.0))
+            maximum_left = max(0, math.ceil(maximum - elapsed))
+            if not self.run_active:
+                text = (
+                    "G1: giơ 2 ngón THEO DÕI 10 frame rồi bước chậm ra xa camera. "
+                    "Tự dừng khi đủ 4 giây chuyển động + 30 frame + 40 mẫu /odom; trần 00:20."
+                )
+            elif self._auto_stop_waiting_for_rest:
+                text = "G1 — ĐÃ GỬI LỆNH DỪNG; chờ /odom xác nhận MiR đứng yên 0,5 giây để tự đóng lượt."
+            else:
+                movement_left = max(
+                    0.0,
+                    float(policy.get("moving_duration_s", 4.0)) - self._g1_moving_duration_s,
+                )
+                text = (
+                    f"G1 — CÒN TỐI ĐA {self._format_countdown(maximum_left)}. "
+                    f"Còn {movement_left:.1f} giây chuyển động để đạt mốc 4 giây; cần đủ 30 frame và 40 mẫu /odom. "
+                    "Đủ cả ba thì dừng ngay; hết giờ sẽ lưu CHƯA ĐẠT."
+                )
+        elif phase == "pilot":
+            study = self.study_combo.currentData() or "A"
+            profile = self.profile_combo.currentData() or ""
+            condition = self.condition_combo.currentData() or ""
+            campaign = (
+                "D_STATIC" if study == "D" and condition == "static_geometry"
+                else "D_BRAKE" if study == "D" and profile == "D_BRAKE"
+                else "B_R0" if study == "B" and profile == "R0"
+                else ""
+            )
+            maximum = float(policy.get("study_maximum_duration_s", {}).get(campaign, policy.get("maximum_duration_s", 120.0)))
+            maximum_left = max(0, math.ceil(maximum - elapsed))
+            if study == "B" and profile == "R0" and condition == "no_occlusion":
+                target_frames = self._b_no_occlusion_target_frames
+                seconds = float(policy.get("no_occlusion_duration_s", 15.0))
+                if self.run_active and self._b_no_occlusion_start_at is not None:
+                    criterion_left = max(0, math.ceil(seconds - (time.monotonic() - self._b_no_occlusion_start_at)))
+                else:
+                    criterion_left = int(seconds)
+                text = (
+                    f"B-R0 KHÔNG CHE — còn {self._format_countdown(criterion_left)} để đủ 15 giây; "
+                    f"frame owner {target_frames}/{policy.get('minimum_no_occlusion_target_frames', 100)}. "
+                    f"Đủ cả hai tự đóng; giới hạn lượt còn {self._format_countdown(maximum_left)}."
+                )
+            elif study == "B" and profile == "R0" and self._b_reacquisition_complete_at is not None:
+                left = max(0, math.ceil(float(policy.get("post_reacquisition_s", 3.0)) - (time.monotonic() - self._b_reacquisition_complete_at)))
+                completion_label = (
+                    "mốc kết thúc lượt đi ngang"
+                    if self._b_reacquisition_source == "operator_occlusion_end"
+                    else "owner ổn định 10 frame sau khi xuất hiện lại"
+                )
+                text = (
+                    f"B-R0 — TỰ ĐÓNG SAU {self._format_countdown(left)} kể từ {completion_label}; "
+                    f"giới hạn lượt còn {self._format_countdown(maximum_left)}."
+                )
+            elif study == "D" and condition == "static_geometry":
+                task = self.current_schedule_trial or {}
+                done = int(task.get("point_cursor", 0))
+                required = int(task.get("required_measurements", policy.get("d_static_required_points_per_trial", 4)))
+                text = (
+                    f"D TĨNH — còn {max(0, required - done)} điểm ({done}/{required}); "
+                    f"đủ {required} điểm tự đóng lượt. Trần còn {self._format_countdown(maximum_left)}."
+                )
+            elif study == "D" and profile == "D_BRAKE":
+                text = (
+                    f"D PHANH — đánh dấu stop_command khi muốn dừng; /odom tự ghi brake_start và robot_rest, "
+                    f"sau robot_rest lượt tự đóng. Trần còn {self._format_countdown(maximum_left)}; hết giờ thiếu mốc là CHƯA ĐẠT."
+                )
+            else:
+                text = (
+                    f"LƯỢT PILOT — trần còn {self._format_countdown(maximum_left)}. "
+                    "Tự đóng khi đủ mốc kịch bản; hết trần thiếu mốc sẽ lưu CHƯA ĐẠT."
+                )
+            if not self.run_active:
+                text = text.replace("còn ", "tối đa ", 1)
+        elif phase == "evaluation":
+            maximum = float(policy.get("maximum_duration_s", 180.0))
+            maximum_left = max(0, math.ceil(maximum - elapsed))
+            text = (
+                f"G3 CHƯA MỞ — khi được mở, trần mỗi lượt là {self._format_countdown(maximum)}; "
+                "tự đóng theo tiêu chí đã khóa, timeout không được tính là đạt."
+            )
+            if self.run_active:
+                text = f"G3 — CÒN TỐI ĐA {self._format_countdown(maximum_left)}; thiếu tiêu chí khi hết giờ là CHƯA ĐẠT."
+        else:
+            text = "Chọn một giai đoạn để xem thời lượng và điều kiện tự kết thúc."
+        self.countdown_label.setText(text)
 
     def _auto_mark_g0_event(self, event_name, details=None):
         if event_name in self._g0_auto_events:
@@ -1600,7 +1763,7 @@ class ResearchPanel(QWidget):
                 "4. Sau khi đủ thao tác và tối thiểu 30 giây, G0 tự đóng và kiểm tra CSV, /odom, stage timing cùng khả năng mở lại bag. Nếu chưa đủ thao tác sau 120 giây, lượt tự đóng nhưng sẽ bị đánh dấu chưa đạt.",
                 "5. Thời gian UTC, monotonic, ROS, frame RGB-D, lệnh và trạng thái được ghi tự động; không cần điện thoại, video ngoài, sync marker hay bấm đánh dấu sự kiện.",
             ))
-            prep = "• G0 là kiểm tra hệ thống, không phải kết quả A–D. Ứng dụng đang ở dry_run; bag chỉ ghi trong lượt vừa bắt đầu, không ghi nền. Depth lỗi được lưu tự động nếu tình cờ xuất hiện, nhưng không bắt bạn tạo lỗi này."
+            prep = "• G0 là kiểm tra hệ thống, không phải kết quả A–D. Ứng dụng giữ chế độ LIVE nhưng khóa publish /cmd_vel trong G0; khi chuyển sang G1, cùng giao diện tự mở điều khiển tốc độ thấp. Bag chỉ ghi trong lượt đã bắt đầu, không ghi nền. Depth lỗi được lưu nếu tự xuất hiện; không cần tạo lỗi này."
         elif phase == "g1":
             procedure = "\n".join((
                 "1. Ứng dụng đã tự chọn D_BRAKE, MiR100-01, sàn cố định và tải thêm 0 kg. Giữ hành lang trống, dừng vật lý trong tầm với.",
@@ -1652,7 +1815,7 @@ class ResearchPanel(QWidget):
         is_g1 = phase == "g1"
         is_evaluation = phase == "evaluation"
         g0_bag_requested = is_preflight
-        g0_mode_ok = not is_preflight or self.control_mode == "dry_run"
+        g0_mode_ok = not is_preflight or self.control_mode == "live"
         g0_verified = self._update_automatic_preflight_state()
         all_preflight = all(item.isChecked() for item in self.preflight_checks)
         human_study = study_id in {"A", "B"}
@@ -1726,17 +1889,17 @@ class ResearchPanel(QWidget):
         elif is_preflight and g0_bag_requested and not rgbd_enabled:
             reason = "G0 bắt buộc ghi và mở lại bag RGB-D ngắn; bật EXPERIMENT_RECORD_RGBD=1 trước khi mở ứng dụng."
         elif is_preflight and not g0_mode_ok:
-            reason = "G0 yêu cầu MIR_CONTROL_MODE=dry_run để chắc chắn lệnh vận tốc không được phát tới MiR."
+            reason = "G0/G1 dùng cùng chế độ LIVE; G0 khóa publish /cmd_vel, G1 chỉ mở bám sau cử chỉ bắt đầu."
         elif is_preflight and not registration_ok:
             reason = "Đăng ký khuôn mặt trên camera trước; nút bắt đầu sẽ tự mở khi giao diện nhận owner."
         elif is_preflight:
             reason = "Sẵn sàng: đăng ký owner rồi giơ 2 ngón THEO DÕI trong 10 khung hình để tự bắt đầu G0."
         elif is_g1 and not g0_verified:
-            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run: đủ 30 giây, frame/stage timing, thao tác tự nhận diện, bag đọc lại được và lệnh không publish."
+            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0: đủ 30 giây, frame/stage timing, thao tác tự nhận diện, bag đọc lại được và lệnh /cmd_vel không publish."
         elif is_g1 and g1_verified:
             reason = "G1 đã có một lượt hợp lệ với đúng snapshot code/model; cổng chỉ cần 1 lượt. Không ghi thêm G1; chuyển sang G2 khi sẵn sàng."
         elif phase in {"pilot", "evaluation"} and not g0_verified:
-            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run trước khi chuyển sang pilot."
+            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 trước khi chuyển sang pilot."
         elif phase in {"pilot", "evaluation"} and not g1_verified:
             reason = "Chưa có G1 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất D_BRAKE tốc độ thấp sau G0 trước khi chuyển sang pilot."
         elif is_g1 and not g1_supported:
@@ -1746,7 +1909,7 @@ class ResearchPanel(QWidget):
         elif is_g1 and not all_preflight:
             reason = "Chờ G0 và kiểm tra dung lượng; các mục xác nhận được ứng dụng tự cập nhật."
         elif is_g1 and not live_mode_ok:
-            reason = "G1 kiểm tra chuyển động thật; cần mở ứng dụng ở chế độ live sau khi G0 đạt."
+            reason = "G1 cần chế độ LIVE; G0 và G1 đã dùng cùng phiên ứng dụng, không cần khởi động lại."
         elif is_g1 and not brake_metadata_ok:
             reason = "Cấu hình G1 tự đặt tốc độ 0,05 m/s, sàn cố định và tải thêm 0 kg."
         elif is_g1:
@@ -1899,6 +2062,10 @@ class ResearchPanel(QWidget):
             "data_partition": phase,
             "source": "real" if self.control_mode == "live" else "dry_run",
             "control_mode": self.control_mode,
+            "motion_publish_policy": (
+                "suppress_all_cmd_vel_while_G0_selected; enable_live_output_after_G1_start_gesture"
+                if self.control_mode == "live" else "non_live_mode"
+            ),
             "research_study_id": study_id,
             "research_study_title": study["title"],
             "research_phase": phase,
@@ -2042,6 +2209,7 @@ class ResearchPanel(QWidget):
             self._auto_timeout_reason = ""
             self._b_target_loss_seen = False
             self._b_reacquisition_complete_at = None
+            self._b_reacquisition_source = ""
             self._b_owner_was_present = False
             self._b_no_occlusion_target_frames = 0
             self._b_no_occlusion_start_at = (
@@ -2131,6 +2299,15 @@ class ResearchPanel(QWidget):
         if not self.run_active:
             return
         event_id = self.event_combo.currentData()
+        if (
+            event_id == "occlusion_end"
+            and self.study_combo.currentData() == "B"
+            and self.phase_combo.currentData() == "pilot"
+            and self.profile_combo.currentData() == "R0"
+            and self.condition_combo.currentData() == "partial_occlusion"
+        ):
+            self._b_reacquisition_complete_at = time.monotonic()
+            self._b_reacquisition_source = "operator_occlusion_end"
         if event_id == "stop_command":
             self._research_stop_event_seen = True
             self._g1_stop_event_logged = True
@@ -2499,7 +2676,7 @@ class ResearchPanel(QWidget):
                 has_stop_gesture = any(row.get("gesture_command") == "stop" for row in frame_rows)
                 has_follow_gesture = any(row.get("gesture_command") == "follow" for row in frame_rows)
                 if (
-                    metadata.get("control_mode") == "dry_run"
+                    metadata.get("control_mode") == "live"
                     and duration_s >= 30.0
                     and counts.get("frames", 0) > 0
                     and counts.get("commands", 0) > 0
@@ -2686,6 +2863,7 @@ class ResearchPanel(QWidget):
             and self._b_reacquisition_complete_at is None
         ):
             self._b_reacquisition_complete_at = time.monotonic()
+            self._b_reacquisition_source = "stable_owner_after_loss"
 
     def shutdown_timers(self):
         self._closing = True
