@@ -4,12 +4,12 @@ Tài liệu thao tác này được lập theo Google Doc **“Kế hoạch bố
 
 ## 1. Thứ tự triển khai
 
-1. **G0 — Kiểm tra trên bàn:** khóa phiên bản code/model/cấu hình; đo sai số đồng bộ; chạy dry-run với cử chỉ, mất dấu và depth lỗi; mở lại bag/CSV/video và kiểm tra liên kết frame–lệnh. Dry-run phải xác nhận không làm MiR chuyển động.
+1. **G0 — Kiểm tra trên bàn:** khóa phiên bản code/model/cấu hình; chạy dry-run với cử chỉ, mất dấu rồi nhận lại mục tiêu; mở lại bag/CSV và kiểm tra liên kết frame–lệnh. Ứng dụng ghi UTC, monotonic, ROS, RGB-D, lệnh và `/odom` tự động; không cần camera điện thoại/video ngoài hoặc sync marker cho G0. Depth lỗi được ghi nếu tự xuất hiện, không bắt người vận hành tạo lỗi. Dry-run phải xác nhận không làm MiR chuyển động.
 2. **G1 — Kiểm tra MiR ở khu vực đã được duyệt:** trong giao diện chọn D → D_BRAKE → G1; kiểm tra lệnh ROS, `/odom`, nút dừng vật lý và hành lang; thử một đoạn rất ngắn ở tốc độ lab cho phép, rồi đánh dấu lệnh dừng và robot đứng yên. G1 chỉ ghi CSV, không ghi bag RGB-D và không tính là lượt D phanh. Không chuyển bước nếu lệnh và chuyển động thực không khớp.
 3. **G2 — Pilot:** bắt đầu với B (che khuất/bắt lại đúng người) và D (hình học tĩnh, vài lần phanh). Chạy A trên bàn song song. Dữ liệu phanh và tuổi quan sát là đầu vào để chốt giới hạn cho C.
 4. **G3 — Đánh giá:** chỉ mở sau khi đã khóa commit, model, ngưỡng, cấu hình, thứ tự chạy, tiêu chí chấm và cỡ mẫu dựa trên pilot. Dùng lượt/người/tuyến mới khi thiết kế yêu cầu; kiểm tra dữ liệu sau từng lượt.
 
-Nếu chỉ có một buổi với MiR: đồng bộ và kiểm tra tĩnh → G1 → D tĩnh và vài lượt phanh pilot với mục tiêu mô phỏng → pilot B. A live chỉ sau khi replay bench A0 được triển khai/đạt; C chỉ sau khi có dữ liệu phanh và tham chiếu độc lập.
+Nếu chỉ có một buổi với MiR: kiểm tra timestamp và G0 tự động → G1 → D tĩnh và vài lượt phanh pilot với mục tiêu mô phỏng → pilot B. A live chỉ sau khi replay bench A0 được triển khai/đạt; C chỉ sau khi có dữ liệu phanh và tham chiếu độc lập.
 
 ## 2. Việc phải chuẩn bị trước khi đo
 
@@ -23,7 +23,7 @@ Nếu chỉ có một buổi với MiR: đồng bộ và kiểm tra tĩnh → G1
 
 ### Đồng bộ và tham chiếu
 
-- [ ] Dùng đồng hồ `monotonic` của host cho mọi stage; giữ thêm timestamp sensor D435, ROS, timestamp host nhận và ghi miền đồng hồ. Đo offset, drift và sai số đồng bộ trước khi chốt ngưỡng.
+- [ ] Dùng đồng hồ UTC và `monotonic` của host cho mọi stage; giữ thêm timestamp sensor D435, ROS, timestamp host nhận và ghi miền đồng hồ. Chỉ đo offset/drift với nguồn video ngoài ở các nghiên cứu thực sự dùng nguồn tham chiếu đó; G0 không cần sync video ngoài.
 - [ ] Định lượng overhead của logger/stage timing trong G0 (FPS và p95 stage khi log bật/tắt); giữ cùng cách ghi log cho mọi profile A/B/C.
 - [ ] Chuẩn bị camera ngoài thấy người, vật che, mép trước MiR và vạch sàn; ưu tiên 60 FPS khi cần đo thời điểm nhanh. Mỗi lượt có mốc sync nhìn/nghe được và event tương ứng trong log.
 - [ ] Chuẩn bị thước laser đã kiểm tra hoặc phép đo ngoài đã hiệu chuẩn, datum mép trước MiR và mục tiêu phẳng cho C/D. Ghi độ phân giải và sai số dụng cụ.
@@ -120,4 +120,30 @@ logs/<study>_<phase>_<block>_<condition>_<rep>_<run_id>/
 
 Sau mỗi block, mở một bag/video, kiểm tra timestamp, mốc sync, topic thật, độ phủ tham chiếu và ghép frame–command trước khi tháo bố trí. Giữ cả lượt có lỗi hệ thống và kết quả xấu; lượt lặp nhận `run_id` mới, liên kết lượt gốc và ghi lý do.
 
-Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_anchors.csv` có `video_time_s,host_monotonic_ns` (ít nhất hai mốc ở đầu/cuối) và `gap_annotations.csv` có `video_time_s,g_ref_m` cùng datum/phương pháp/độ bất định. Công cụ ánh xạ sẽ ghi `gap_reference_annota
+Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_anchors.csv` có `video_time_s,host_monotonic_ns` (ít nhất hai mốc ở đầu/cuối) và `gap_annotations.csv` có `video_time_s,g_ref_m` cùng datum/phương pháp/độ bất định. Công cụ ánh xạ sẽ ghi `gap_reference_annotated.csv` riêng, giữ nguyên file gốc và báo residual sync. Nếu residual vượt ngưỡng, không ghép chuỗi tham chiếu đó với log.
+
+## 4.1 Bộ thu tự động trong giao diện
+
+Giao diện lập **lịch phiên**, tự gán điều kiện/block/lượt, lưu trạng thái sau mỗi thao tác, kiểm tra các tệp khi kết thúc lượt và nạp hướng dẫn lượt kế tiếp. Bộ thu không tự khởi động ghi hình hoặc mở khóa chuyển động: người vận hành vẫn bấm **Bắt đầu lượt**; với lượt live, robot mặc định bị khóa và chỉ chuyển động sau thao tác mở khóa riêng. Bag RGB-D chỉ bắt đầu cùng lượt đã bấm bắt đầu, không ghi nền lúc chờ.
+
+- **D tĩnh:** 9 lần đặt độc lập/góc camera, mỗi lượt có 4 điểm theo thứ tự khoảng cách ngẫu nhiên; tổng 36 điểm. Placement 1–2 được ghi `calibration`, placement 3 `held_out_test`. Trước khi lập phiên phải nhập bốn khoảng cách, ba pitch và số đo thực của chiều cao tâm camera/offset tới datum mép trước.
+- **D phanh:** 12 lượt theo ma trận 2 trần tốc độ × 2 mức tải × 3 lần, thứ tự được xáo trộn bên trong từng block. Trước mỗi lượt phải xác nhận pin hiện tại và vị trí tải thực; giao diện kiểm tra lệnh tuyến tính không vượt trần đã lập. Đây là pilot, không tự quyết định ngưỡng an toàn cho C.
+- **B pilot R0:** 12 episode: ba block gồm che một phần, che kín, decoy xuất hiện trước và đối chứng không che. Đây chỉ là baseline R0, chưa phải phép so sánh R0/R1/R2. Cần người tham gia, người hỗ trợ/decoy, video ngoài và xác nhận live/safety/consent.
+- **A0, C live và so sánh R0/R1/R2:** không cho lập lịch vì các thuật toán/công cụ hoặc tham chiếu cần thiết chưa được triển khai theo kế hoạch.
+
+File tiến độ phiên dạng JSON được lưu tại `experiments/logs/four_studies/_sessions/`; sau khi đóng mỗi lượt, log riêng nằm trong `experiments/logs/four_studies/<run_id>/` và bag RGB-D của lượt nằm cạnh file phiên. Khi khởi động lại, phiên chưa xong được khôi phục; lượt đang ghi được đánh dấu gián đoạn để người vận hành thử lại hoặc bỏ qua có lý do. Lượt lỗi được giữ nguyên, không ghi đè. Lượt chỉ tự chuyển tiếp khi bộ kiểm tra cấu trúc/dữ liệu đạt.
+
+Trước khi lập bất kỳ phiên pilot nào, giao diện đòi G0 dry-run và G1 live đạt với cùng hash code/model; đồng thời yêu cầu checklist, RGB-D bật trước khi mở app và metadata thiết bị. Đây là cổng vận hành; nó không chứng minh rằng phép đo ngoài đã hiệu chuẩn. Chạy G0/G1 và pilot trên thiết bị vẫn phải được thực hiện riêng, theo kiểm soát của người vận hành.
+
+## 5. Đánh giá trạng thái code sau khi chuẩn bị collector
+
+| Phần | Hiện có | Cần làm trước khi dùng làm dữ liệu chính |
+|---|---|---|
+| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger có UTC/monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements; G1/pilot gate đọc log G0/G1 cùng hash code/model; bag chỉ ghi trong lượt được bắt đầu | G0 cần chạy để xác nhận timestamp, bag và overhead; dấu sự kiện gesture/mất dấu/nhận lại được tự ghi từ telemetry, không yêu cầu video ngoài; checkbox an toàn/đồng thuận ở các lượt live vẫn do người vận hành xác nhận |
+| A scheduler | S0 tuần tự hiện hữu; stage timing cơ bản đã được ghi | Chưa có replay runner, S1/S2, queue/drop/resource telemetry và công cụ nhãn cue; GUI khóa A pilot cho tới khi đủ các phần này |
+| B reacquisition | R0 hiện hữu gồm latch/10 frame; đã thêm event ReID/identity/resume cơ bản | R1/R2 chưa có; cần xác nhận owner/decoy labels, first motion và quy trình xử lý khi không thấy mặt bằng pilot |
+| C age/braking | P hiện tại | Chưa có giới hạn từ tuổi ảnh/phanh; cần D pilot + ground truth rồi mới cài B1–B3 |
+| D geometry/braking | Đã có form điểm ảnh/g_ref tĩnh, link tới frame bag và script deproject ROI; D_BRAKE là baseline P với event thủ công; metadata ghi tốc độ mục tiêu/tải/sàn/pin | Script hiện tính chuyển đổi danh định cho một điểm; chưa so axial/danh định/hiệu chỉnh, chưa fit mô hình giữ riêng, chưa có detector mặt phẳng; D brake cần kiểm tra tốc độ/tải và sync ngoài |
+| Quy trình app | Tab hướng dẫn A–D; lịch tự động D tĩnh/D phanh/B-R0 có lưu/khôi phục, kiểm tra log, retry/skip có lý do; G1 đòi log G0 cùng hash code/model, ≥30 s, frame/timing, gesture và mất dấu/nhận lại tự nhận diện, bag đọc lại được, lệnh dry-run không publish; pilot đòi log G1 có dịch chuyển /odom, stop command và robot-rest; D tĩnh giữ placement 1–2/3 riêng với held-out | Cần QA G0/G1 trên thiết bị; video ngoài chỉ cần cho phép đo tham chiếu độc lập ở các nghiên cứu yêu cầu, không phải cho G0 |
+
+Do đó **chưa được xem là sẵn sàng thu kết quả chính**. Luồng G0 tự động cần được QA bằng lượt dry-run trên thiết bị: làm theo prompt, xác nhận bag/timestamp/overhead rồi mới qua G1. Video ngoài không còn là điều kiện cho G0; vẫn cần nguồn tham chiếu độc lập trong các phép đo A/B/C/D mà kế hoạch yêu cầu. A cần replay/S1/S2; C cần D brake pilot, gap tham chiếu và B1–B3 trước khi mở đo live. Không dùng checkbox trong giao diện thay cho kiểm tra kỹ thuật hoặc quy trình lab.

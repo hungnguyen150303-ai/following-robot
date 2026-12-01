@@ -28,10 +28,11 @@ Bag RealSense chỉ ghi trong lượt được yêu cầu, tại `experiments/lo
 
 ### G0 — kiểm tra ghi nhận
 
-1. Chạy ở `dry_run`, giữ khóa chuyển động.
-2. Trong lượt G0 ít nhất 30 giây, thử STOP, THEO DÕI, làm mất dấu mục tiêu và kiểm tra depth không hợp lệ; đánh dấu từng mốc trên giao diện.
-3. Đánh dấu ít nhất hai sync marker theo video ngoài, rồi kết thúc để ứng dụng mở đọc lại bag RGB-D.
-4. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag và các lệnh không publish chuyển động đều đạt kiểm tra.
+1. Đăng ký khuôn mặt như bình thường; chờ giao diện báo có owner. Chạy ở `dry_run`, robot luôn khóa.
+2. Nhấn **Bắt đầu ghi G0** một lần, rồi làm theo chỉ dẫn lớn trên giao diện: 2 ngón THEO DÕI, 3 ngón DỪNG, bước khỏi khung đến khi giao diện xác nhận mất dấu, rồi quay lại.
+3. Đứng yên trước camera. Sau ít nhất 30 giây và khi đủ các thao tác, ứng dụng tự dừng, đóng bag và kiểm tra dữ liệu.
+4. Timestamp UTC, monotonic, ROS, frame, lệnh, `/odom`, stage timing và RGB-D được ghi tự động. G0 không cần điện thoại/video ngoài, sync marker, nút đánh dấu sự kiện hay tạo depth lỗi có chủ ý.
+5. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag đọc lại được, cử chỉ/mất dấu/nhận lại có dấu sự kiện và không có lệnh chuyển động được publish.
 
 ```bash
 cd /home/hung1/robot_mir
@@ -56,7 +57,7 @@ Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừn
 - **A:** đang khóa đến khi có replay runner, S1/S2 và telemetry tải.
 - **C:** đang khóa đến khi có dữ liệu phanh, gap tham chiếu và B1–B3.
 
-G1 chỉ mở sau khi có log G0 hoàn tất cùng checksum code/model, có frame, stage timing và ít nhất hai sync marker. Pilot chỉ mở sau log G1 D_BRAKE có odometry chuyển động, lệnh dừng và mốc robot-rest. Các điều kiện này được đọc từ log; checkbox vẫn là xác nhận của người vận hành, không tự kiểm định chất lượng phép đo. G3 hiện khóa cho tới khi cỡ mẫu, tiêu chí và các profile được chốt.
+G1 chỉ mở sau khi có log G0 hoàn tất cùng checksum code/model, có frame, stage timing, cử chỉ/mất dấu/nhận lại tự nhận diện, bag đọc lại được và lệnh không publish. Pilot chỉ mở sau log G1 D_BRAKE có odometry chuyển động, lệnh dừng và mốc robot-rest. Video ngoài vẫn dùng ở những nghiên cứu cần tham chiếu độc lập; G0 không yêu cầu video ngoài. G3 hiện khóa cho tới khi cỡ mẫu, tiêu chí và các profile được chốt.
 
 ## Kiểm tra lượt sau khi ghi
 

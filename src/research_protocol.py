@@ -153,7 +153,7 @@ STUDIES = {
 
 COMMON_PREFLIGHT = [
     "Đã ghi phiên bản code/model và checksum cấu hình.",
-    "Đã kiểm tra timestamp monotonic, sensor/ROS và sai số mốc đồng bộ.",
+    "Đã xác nhận UTC/monotonic/ROS được ghi; chỉ đo lệch đồng hồ ngoài khi nghiên cứu dùng video tham chiếu.",
     "Đã mở thử CSV/bag/video và xác nhận frame–lệnh–/odom ghép được.",
     "Đã xác định namespace /cmd_vel, trạng thái robot và chế độ control_mode.",
     "Đã kiểm tra khu vực, vai trò giám sát và dừng vật lý theo quy trình lab.",
