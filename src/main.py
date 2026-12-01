@@ -2237,7 +2237,19 @@ class MainWindow(QMainWindow):
             log_reid_attempt(False, 'empty_face_region')
             return False
         face_region_rgb = cv2.cvtColor(face_region, cv2.COLOR_BGR2RGB)
-        faces = face_app.get(face_region_rgb)
+        try:
+            faces = face_app.get(face_region_rgb)
+        except Exception as exc:
+            rospy.logwarn_throttle(
+                5.0,
+                "InsightFace re-identification failed for candidate %s: %s",
+                person.get('id', ''),
+                exc,
+            )
+            log_reid_attempt(False, 'insightface_inference_error')
+            self.face_status_label.setText("Đang thử nhận lại khuôn mặt…")
+            self.face_status_label.setStyleSheet("font-size: 11pt; color: orange;")
+            return False
 
         if len(faces) >= 5:
             log_reid_attempt(False, 'too_many_faces', face_count=len(faces))
@@ -2346,7 +2358,7 @@ class MainWindow(QMainWindow):
         if not self.is_moving_to_goal and not self.is_rotating:
             if is_tracking:
                 if target_id not in [p['id'] for p in person_list]:
-                    if experiment_run_active and experiment_logger.metadata.get('research_study_id') == 'B':
+                    if self.experiment_run_active and experiment_logger.metadata.get('research_study_id') == 'B':
                         self.research_resume_command_pending = True
                     self.target_loss_latched = True
                     self.target_reacquisition_stable_frames = 0
