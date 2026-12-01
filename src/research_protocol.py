@@ -120,6 +120,7 @@ STUDIES = {
         "events": [
             ("sync_marker", "Đánh dấu đồng bộ"),
             ("occlusion_start", "Bắt đầu che khuất"),
+            ("occlusion_end", "Kết thúc che/cắt ngang"),
             ("owner_visible", "Owner xuất hiện lại"),
             ("decoy_visible", "Decoy xuất hiện"),
             ("identity_confirmed", "Xác nhận đúng danh tính"),
