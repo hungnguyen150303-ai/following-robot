@@ -33,6 +33,41 @@ LAB_SETUP = {
     "robot_firmware": "unknown (không có telemetry firmware)",
 }
 
+# Capture windows follow the protocol's event/sample completion criteria.
+# Maximums only close an incomplete run; they never make it pass validation.
+RUN_TIMING_POLICIES = {
+    "preflight": {
+        "minimum_duration_s": 30.0,
+        "maximum_duration_s": 120.0,
+        "minimum_frames": 150,
+        "auto_start_gesture_frames": 10,
+    },
+    "g1": {
+        "moving_duration_s": 4.0,
+        "minimum_frames": 30,
+        "minimum_moving_odom_samples": 40,
+        "maximum_duration_s": 20.0,
+        "auto_start_gesture_frames": 10,
+    },
+    "pilot": {
+        "maximum_duration_s": 120.0,
+        "post_reacquisition_s": 3.0,
+        "minimum_reacquisition_stable_frames": 10,
+        "no_occlusion_duration_s": 15.0,
+        "minimum_no_occlusion_target_frames": 100,
+        "d_static_required_points_per_trial": 4,
+        "study_maximum_duration_s": {
+            "B_R0": 90.0,
+            "D_STATIC": 300.0,
+            "D_BRAKE": 30.0,
+        },
+    },
+    "evaluation": {
+        "maximum_duration_s": 180.0,
+        "post_completion_s": 5.0,
+    },
+}
+
 STUDIES = {
     "A": {
         "title": "A — Lịch xử lý cử chỉ STOP dưới tải",
