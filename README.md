@@ -433,17 +433,17 @@ docker exec -it mir_follower_app bash  # Vào container
 
 Giao diện hiện hành là **HƯỚNG DẪN ĐO — NGHIÊN CỨU A–D**. Làm theo thứ tự G0 kiểm tra ghi nhận, G1 kiểm tra MiR tốc độ thấp, G2 pilot rồi G3 đánh giá chính. Kịch bản, chỉ số và phần còn thiếu được ghi tại [`experiments/paper/four_studies_data_collection_plan.md`](experiments/paper/four_studies_data_collection_plan.md).
 
-Để chạy G0, giữ robot ở `dry_run` và dùng lệnh:
+Mở một lần ở `live`; G0 khóa publish `/cmd_vel` hoàn toàn, còn G1 tự mở bám tốc độ thấp sau cử chỉ bắt đầu. Không cần tắt/mở lại giao diện giữa G0 và G1:
 
 ```bash
 export ROBOT_IP=192.168.12.20
-export MIR_CONTROL_MODE=dry_run
+export MIR_CONTROL_MODE=live
 export EXPERIMENT_LOGGING=1
 export EXPERIMENT_RECORD_RGBD=1
 ./run_mir.sh
 ```
 
-G0 cần bag RGB-D ngắn để thử ghi và mở lại; bag chỉ ghi sau khi owner giữ cử chỉ THEO DÕI 10 frame để tự bắt đầu G0, không ghi nền khi chờ. G1 tự bắt đầu bằng cử chỉ THEO DÕI 10 frame khi MiR đứng yên, tự bám ở 0,05 m/s và dừng sau khi đủ 4 giây chuyển động, 30 frame và 40 mẫu `/odom`, rồi chờ xác nhận đứng yên. Một G1 hợp lệ là đủ; giao diện yêu cầu thả cử chỉ trước khi cho thử lại và khóa ghi thêm sau khi G1 đạt. Bộ thu tự động hiện lập lịch/kiểm tra tiến độ D tĩnh (36 điểm), D phanh (12 lượt pilot) và B-R0 (12 episode baseline). Các lượt pilot/evaluation dùng mốc sự kiện hoặc giới hạn tối đa; hết hạn mà chưa đủ điều kiện sẽ lưu `scenario_incomplete`. A0, C và so sánh B-R0/R1/R2 còn khóa theo tình trạng thuật toán trong kế hoạch. Nếu logger không tạo được thư mục, ứng dụng sẽ chặn bắt đầu lượt. Sau khi ghi, chạy `experiments/scripts/validate_research_run.py` trước khi sử dụng dữ liệu.
+G0 cần bag RGB-D ngắn để thử ghi và mở lại; bag chỉ ghi sau khi owner giữ cử chỉ THEO DÕI 10 frame để tự bắt đầu G0, không ghi nền khi chờ. Trong G0 ứng dụng không publish `/cmd_vel`; sang G1 trên cùng giao diện, khi MiR đứng yên, cử chỉ THEO DÕI 10 frame tự bắt đầu lượt và mở bám 0,05 m/s. Ô hướng dẫn màu xanh nêu hành động, còn ô đếm ngược màu vàng hiển thị tiêu chí tự dừng và thời gian còn lại. G1 tự dừng khi đủ 4 giây chuyển động, 30 frame và 40 mẫu `/odom`, rồi chờ xác nhận đứng yên. Một G1 hợp lệ là đủ; giao diện yêu cầu thả cử chỉ trước khi cho thử lại và khóa ghi thêm sau khi G1 đạt. Bộ thu tự động hiện lập lịch/kiểm tra tiến độ D tĩnh (36 điểm), D phanh (6 lượt pilot) và B-R0 (12 episode baseline). Các lượt pilot/evaluation dùng mốc sự kiện hoặc giới hạn tối đa; hết hạn mà chưa đủ điều kiện sẽ lưu `scenario_incomplete`. A0, C và so sánh B-R0/R1/R2 còn khóa theo tình trạng thuật toán trong kế hoạch. Nếu logger không tạo được thư mục, ứng dụng sẽ chặn bắt đầu lượt. Sau khi ghi, chạy `experiments/scripts/validate_research_run.py` trước khi sử dụng dữ liệu.
 
 A đang chờ replay runner, S1/S2 và telemetry tải; B hiện chỉ có lịch pilot R0; C chờ dữ liệu phanh và B1–B3; D có lịch tự động pilot nhưng phần phân tích hình học/hiệu chỉnh còn thiếu. G1 chỉ mở sau khi logger xác nhận G0 cùng checksum code/model; pilot cần log G1 có chuyển động, dừng và robot-rest. G3 chưa mở. Các giao diện, log và kết quả E1/C1 cũ là dữ liệu lịch sử, không phải kết quả cho kế hoạch A–D.
 
