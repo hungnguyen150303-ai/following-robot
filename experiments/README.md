@@ -28,26 +28,26 @@ Bag RealSense chỉ ghi trong lượt được yêu cầu, tại `experiments/lo
 
 ### G0 — kiểm tra ghi nhận
 
-1. Đăng ký khuôn mặt như bình thường; chờ giao diện báo có owner. Chạy ở `dry_run`, robot luôn khóa.
+1. Mở ứng dụng một lần ở `live`; đăng ký khuôn mặt và chờ giao diện báo có owner. Khi đang ở G0, ứng dụng khóa publish `/cmd_vel` nên robot không được điều khiển bởi lượt này.
 2. Khi giao diện báo có owner, giơ 2 ngón THEO DÕI liên tục 10 khung hình để tự bắt đầu G0; làm theo chỉ dẫn lớn: 3 ngón DỪNG, bước khỏi khung đến khi giao diện xác nhận mất dấu, rồi quay lại.
 3. Đứng yên trước camera. Sau ít nhất 30 giây và khi đủ các thao tác, ứng dụng tự dừng, đóng bag và kiểm tra dữ liệu.
 4. Timestamp UTC, monotonic, ROS, frame, lệnh, `/odom`, stage timing và RGB-D được ghi tự động. G0 không cần điện thoại/video ngoài, sync marker, nút đánh dấu sự kiện hay tạo depth lỗi có chủ ý.
-5. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag đọc lại được, cử chỉ/mất dấu/nhận lại có dấu sự kiện và không có lệnh chuyển động được publish.
+5. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag đọc lại được, cử chỉ/mất dấu/nhận lại có dấu sự kiện và G0 không publish `/cmd_vel`.
 
 ```bash
 cd /home/hung1/robot_mir
 export ROBOT_IP=192.168.12.20
-export MIR_CONTROL_MODE=dry_run
+export MIR_CONTROL_MODE=live
 export EXPERIMENT_LOGGING=1
 export EXPERIMENT_RECORD_RGBD=1
 ./run_mir.sh
 ```
 
-Bag G0 là bắt buộc để xác nhận recorder và khả năng đọc lại, nhưng chỉ ghi trong lượt G0 đã bắt đầu. Với G1, khởi động lại ứng dụng ở `live`; không cần RGB-D bag.
+Bag G0 là bắt buộc để xác nhận recorder và khả năng đọc lại, nhưng chỉ ghi trong lượt G0 đã bắt đầu. G0 và G1 dùng cùng phiên ứng dụng LIVE; không cần khởi động lại và G1 không cần RGB-D bag.
 
 ### G1 — kiểm tra MiR tốc độ thấp
 
-Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 là 0,05 m/s; ứng dụng tự điền sàn và tải 0 kg, firmware/pin không có telemetry ghi `unknown`. Bag RGB-D không cần bật cho G1. Khi `/odom` xác nhận đứng yên, giơ 2 ngón THEO DÕI liên tục 10 frame (khoảng 0,3–0,5 giây): ứng dụng tự bắt đầu log và mở bám. Hạ tay ngay khi giao diện hiện **ĐANG G1**, rồi bước chậm ra xa camera 1–2 bước theo đường thẳng để MiR bám tới. Giao diện đếm tiến độ 4 giây chuyển động, 30 frame và 40 mẫu `/odom`; đủ cả ba thì tự dừng. Sau đó đứng yên để `/odom` xác nhận và tự đóng lượt. Hết 20 giây khi thiếu điều kiện thì lưu chưa đạt. Cổng G1 chỉ cần một lượt hợp lệ; muốn thử lại phải thả cử chỉ về trạng thái nghỉ trước. Cử chỉ 3 ngón DỪNG và nút dừng vật lý vẫn có thể dừng sớm.
+Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng, đổi lựa chọn trong cùng giao diện sang D → D_BRAKE → G1. Giới hạn tốc độ G1 là 0,05 m/s; ứng dụng tự điền sàn và tải 0 kg, firmware/pin không có telemetry ghi `unknown`. Bag RGB-D không cần bật cho G1. Khi `/odom` xác nhận đứng yên, giơ 2 ngón THEO DÕI liên tục 10 frame (khoảng 0,3–0,5 giây): ứng dụng tự bắt đầu log và mở bám. Hạ tay ngay khi giao diện hiện **ĐANG G1**, rồi bước chậm ra xa camera 1–2 bước theo đường thẳng để MiR bám tới. Ô hướng dẫn hiển thị tiến độ 4 giây chuyển động, 30 frame và 40 mẫu `/odom`; ô đếm ngược màu vàng cho biết thời gian còn lại trên trần 20 giây và lúc đang chờ robot dừng. Đủ cả ba thì tự dừng. Sau đó đứng yên để `/odom` xác nhận và tự đóng lượt. Hết 20 giây khi thiếu điều kiện thì lưu chưa đạt. Cổng G1 chỉ cần một lượt hợp lệ; muốn thử lại phải thả cử chỉ về trạng thái nghỉ trước. Cử chỉ 3 ngón DỪNG và nút dừng vật lý vẫn có thể dừng sớm.
 
 ### G2 — pilot
 
