@@ -48,6 +48,10 @@ services:
       # Application code (for development)
       - ./src:/app/src:ro
       - ./assets:/app/assets:ro
+      # Include deployment files in the experiment software fingerprint
+      - ./Dockerfile:/app/Dockerfile:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      - ./run_mir.sh:/app/run_mir.sh:ro
       # Experiment tools and paper-oriented logs; kept outside the container
       - ./experiments:/app/experiments:rw
       
