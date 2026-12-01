@@ -29,7 +29,7 @@ Bag RealSense chỉ ghi trong lượt được yêu cầu, tại `experiments/lo
 ### G0 — kiểm tra ghi nhận
 
 1. Đăng ký khuôn mặt như bình thường; chờ giao diện báo có owner. Chạy ở `dry_run`, robot luôn khóa.
-2. Nhấn **Bắt đầu ghi G0** một lần, rồi làm theo chỉ dẫn lớn trên giao diện: 2 ngón THEO DÕI, 3 ngón DỪNG, bước khỏi khung đến khi giao diện xác nhận mất dấu, rồi quay lại.
+2. Khi giao diện báo có owner, giơ 2 ngón THEO DÕI liên tục 10 khung hình để tự bắt đầu G0; làm theo chỉ dẫn lớn: 3 ngón DỪNG, bước khỏi khung đến khi giao diện xác nhận mất dấu, rồi quay lại.
 3. Đứng yên trước camera. Sau ít nhất 30 giây và khi đủ các thao tác, ứng dụng tự dừng, đóng bag và kiểm tra dữ liệu.
 4. Timestamp UTC, monotonic, ROS, frame, lệnh, `/odom`, stage timing và RGB-D được ghi tự động. G0 không cần điện thoại/video ngoài, sync marker, nút đánh dấu sự kiện hay tạo depth lỗi có chủ ý.
 5. Chỉ qua G0 khi CSV, frame–lệnh, `/odom`, stage timing, bag đọc lại được, cử chỉ/mất dấu/nhận lại có dấu sự kiện và không có lệnh chuyển động được publish.
@@ -47,7 +47,7 @@ Bag G0 là bắt buộc để xác nhận recorder và khả năng đọc lại,
 
 ### G1 — kiểm tra MiR tốc độ thấp
 
-Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 không quá 0,10 m/s; nhập tải, sàn, firmware và pin. Bag RGB-D không cần bật cho G1. Mở khóa chuyển động chỉ trong lượt, kiểm tra `/cmd_vel` với `/odom`, phát lệnh dừng rồi kết thúc lượt.
+Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừng. Khởi động lại ở `live`, chọn D → D_BRAKE → G1. Giới hạn tốc độ G1 là 0,05 m/s; ứng dụng tự điền sàn và tải 0 kg, firmware/pin không có telemetry ghi `unknown`. Bag RGB-D không cần bật cho G1. Khi `/odom` xác nhận đứng yên, giơ 2 ngón THEO DÕI liên tục 10 khung hình: ứng dụng tự bắt đầu log và mở bám trong cùng lượt. Ứng dụng tự gửi dừng sau ít nhất 4 giây chuyển động, 30 frame và 40 mẫu `/odom`; sau đó chờ `/odom` xác nhận đứng yên rồi đóng lượt. Cử chỉ 3 ngón DỪNG và nút dừng vật lý vẫn có thể dừng sớm.
 
 ### G2 — pilot
 
@@ -57,7 +57,7 @@ Chỉ sau G0, trong khu vực được duyệt và có người giám sát dừn
 - **A:** đang khóa đến khi có replay runner, S1/S2 và telemetry tải.
 - **C:** đang khóa đến khi có dữ liệu phanh, gap tham chiếu và B1–B3.
 
-G1 chỉ mở sau khi có log G0 hoàn tất cùng checksum code/model, có frame, stage timing, cử chỉ/mất dấu/nhận lại tự nhận diện, bag đọc lại được và lệnh không publish. Pilot chỉ mở sau log G1 D_BRAKE có odometry chuyển động, lệnh dừng và mốc robot-rest. Video ngoài vẫn dùng ở những nghiên cứu cần tham chiếu độc lập; G0 không yêu cầu video ngoài. G3 hiện khóa cho tới khi cỡ mẫu, tiêu chí và các profile được chốt.
+G1 chỉ mở sau khi có log G0 hoàn tất cùng checksum code/model, có frame, stage timing, cử chỉ/mất dấu/nhận lại tự nhận diện, bag đọc lại được và lệnh không publish. Pilot chỉ mở sau log G1 D_BRAKE có odometry chuyển động, lệnh dừng và mốc robot-rest. Các giới hạn tự động hiện tại: G0 tối thiểu 30 giây, tối đa 120 giây; G1 tối đa 20 giây; B-R0 tối đa 90 giây (đối chứng không che cần 15 giây và 100 frame mục tiêu; có che tự kết thúc 3 giây sau khi owner được nhận lại ổn định 10 frame); D tĩnh tối đa 300 giây và tự đóng sau đủ điểm của lượt; D phanh tối đa 30 giây; evaluation tối đa 180 giây. Hết giới hạn khi chưa đủ điều kiện sẽ lưu là `scenario_incomplete`, không được tính là đã đo đạt. Video ngoài vẫn dùng ở những nghiên cứu cần tham chiếu độc lập; G0 không yêu cầu video ngoài. G3 hiện khóa cho tới khi cỡ mẫu, tiêu chí và các profile được chốt.
 
 ## Kiểm tra lượt sau khi ghi
 
