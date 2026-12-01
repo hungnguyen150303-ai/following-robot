@@ -2118,7 +2118,15 @@ class MainWindow(QMainWindow):
         cmd = Twist()
         cmd.linear.x = np.clip(linear_x, -MAX_SPEED, MAX_SPEED)
         cmd.angular.z = np.clip(angular_z, -ANGULAR_SPEED, ANGULAR_SPEED)
-        should_publish = control_mode == 'live'
+        panel = getattr(self, 'experiment_panel', None)
+        g0_publish_lock = bool(
+            panel is not None
+            and panel.phase_combo.currentData() == 'preflight'
+        )
+        # G0 is a live-sensor/logging check, but it must never publish to MiR.
+        # Switching the same panel to G1 removes this phase lock; G1's start
+        # gesture also releases experiment_motion_inhibited under its speed cap.
+        should_publish = control_mode == 'live' and not g0_publish_lock
         if should_publish:
             cmd_vel_pub.publish(cmd)
         publish_end_ns = time.monotonic_ns()
