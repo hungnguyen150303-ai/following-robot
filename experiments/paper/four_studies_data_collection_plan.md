@@ -4,8 +4,8 @@ Tài liệu thao tác này được lập theo Google Doc **“Kế hoạch bố
 
 ## 1. Thứ tự triển khai
 
-1. **G0 — Kiểm tra trên bàn:** khóa phiên bản code/model/cấu hình; chạy dry-run với cử chỉ, mất dấu rồi nhận lại mục tiêu; mở lại bag/CSV và kiểm tra liên kết frame–lệnh. Ứng dụng ghi UTC, monotonic, ROS, RGB-D, lệnh và `/odom` tự động; không cần camera điện thoại/video ngoài hoặc sync marker cho G0. Depth lỗi được ghi nếu tự xuất hiện, không bắt người vận hành tạo lỗi. Dry-run phải xác nhận không làm MiR chuyển động.
-2. **G1 — Kiểm tra MiR ở khu vực đã được duyệt:** trong giao diện chọn D → D_BRAKE → G1; kiểm tra lệnh ROS, `/odom`, nút dừng vật lý và hành lang; thử một đoạn rất ngắn ở tốc độ lab cho phép, rồi đánh dấu lệnh dừng và robot đứng yên. G1 chỉ ghi CSV, không ghi bag RGB-D và không tính là lượt D phanh. Không chuyển bước nếu lệnh và chuyển động thực không khớp.
+1. **G0 — Kiểm tra trên bàn:** chạy dry-run với cử chỉ, mất dấu rồi nhận lại mục tiêu; mở lại bag/CSV và kiểm tra liên kết frame–lệnh. Ứng dụng tự xác nhận checksum, timestamp, CSV/bag, `/odom` và dung lượng từ cấu hình/log; người vận hành chỉ đăng ký khuôn mặt, bấm bắt đầu một lần và làm theo prompt. Không cần camera điện thoại/video ngoài hoặc sync marker cho G0. Depth lỗi được ghi nếu tự xuất hiện, không bắt người vận hành tạo lỗi. Dry-run phải xác nhận không làm MiR chuyển động.
+2. **G1 — Kiểm tra MiR ở khu vực đã được duyệt:** giao diện tự chọn D → D_BRAKE → G1; dùng MiR100-01, LAB01, sàn cố định, tải thêm 0 kg và tốc độ khởi đầu 0,05 m/s. Giao diện ghi lệnh ROS và `/odom`; người vận hành chỉ làm theo hướng dẫn và chủ động mở khóa chuyển động trong lượt. G1 chỉ ghi CSV, không ghi bag RGB-D và không tính là lượt D phanh. Không chuyển bước nếu lệnh và chuyển động thực không khớp.
 3. **G2 — Pilot:** bắt đầu với B (che khuất/bắt lại đúng người) và D (hình học tĩnh, vài lần phanh). Chạy A trên bàn song song. Dữ liệu phanh và tuổi quan sát là đầu vào để chốt giới hạn cho C.
 4. **G3 — Đánh giá:** chỉ mở sau khi đã khóa commit, model, ngưỡng, cấu hình, thứ tự chạy, tiêu chí chấm và cỡ mẫu dựa trên pilot. Dùng lượt/người/tuyến mới khi thiết kế yêu cầu; kiểm tra dữ liệu sau từng lượt.
 
@@ -16,7 +16,7 @@ Nếu chỉ có một buổi với MiR: kiểm tra timestamp và G0 tự động
 ### Thiết bị và cấu hình
 
 - [ ] Ghi commit thực tế và mọi thay đổi chưa commit. Checkout hiện tại **không có thư mục `.git`**, nên chưa thể xác nhận commit; trước khi thu phải tạo bản snapshot/version có thể khôi phục.
-- [ ] Ghi model/firmware MiR, chế độ, tải và vị trí tải, pin, loại sàn; RealSense D435 serial/firmware/intrinsics; độ phân giải và FPS yêu cầu/thực tế; pitch, chiều cao và offset camera.
+- [ ] Ghi một lần cấu hình LAB01/MiR100-01, sàn lab cố định và tải thêm 0 kg. Ứng dụng tự lưu serial/firmware/intrinsics của D435; firmware/pin MiR lấy từ telemetry nếu có, nếu không ghi `unknown`.
 - [ ] Ghi CPU/GPU, RAM, Ubuntu/Docker, phiên bản và checksum weights, tracker, trạng thái nhiệt và log level.
 - [ ] Chốt bộ P nền đang dùng: gain 0,75 s⁻¹; setpoint axial 1,40 m; deadband ±0,03 m; tối đa 5 mẫu hợp lệ; trần tiến/lùi 0,35/0,25 m/s; ramp tăng/giảm 0,35/0,65 m/s². Mọi giới hạn thấp hơn trong pilot phải được ghi lại.
 - [ ] Xác nhận đúng namespace và nguồn phát `/cmd_vel`; ghi cả lệnh yêu cầu, lệnh sau giới hạn, cờ publish và `/odom`. Không coi lệnh phần mềm là vận tốc thực.
@@ -87,9 +87,9 @@ Nếu chỉ có một buổi với MiR: kiểm tra timestamp và G0 tự động
 
 **D1–D3 tĩnh:** mục tiêu phẳng, MiR đứng yên, cùng datum mép trước và cùng điểm/mặt phẳng đo. Pilot **4 khoảng cách × 3 pitch × 3 lần đặt độc lập = 36 điểm**. Đề xuất giữ placement 1–2 cho calibration và placement 3 làm held-out test (24/12 điểm), để tránh rò rỉ giữa tập. So sánh axial z, chuyển đổi danh định và chuyển đổi hiệu chỉnh; ghi `z`, `y`, pitch, offset `L`, `g_ref`, `g_est`, thiếu depth, bias, MAE/median AE, P95 AE và coverage. Kiểm tra dấu bằng một phép đo tay độc lập; dùng `g = z cosθ − y sinθ − L` khi quy ước trục phù hợp.
 
-**D4–D7 động:** khu thử thẳng có khoảng dư, bắt đầu với mục tiêu mô phỏng/mốc cố định; **2 tốc độ thấp × 2 mức tải được phép × ít nhất 3 lần = 12 lượt pilot**. Đạt tốc độ ổn định → phát cùng loại lệnh dừng → ghi đến rest. Bộ ghi hiện đánh dấu `brake_start` khi tốc độ /odom giảm ít nhất `max(0,02 m/s, 5% tốc độ trước dừng)` sau lệnh dừng; `robot_rest` khi tốc độ tịnh tiến <0,02 m/s và tốc độ quay <0,02 rad/s liên tục 0,5 s. Đây là ngưỡng khởi tạo, phải so với nhiễu trong G0 và video ngoài rồi khóa trước G3; video ngoài là nguồn đối chiếu. Tính trễ `t_brake−t_cmd0`, thời gian dừng `t_rest−t_cmd0`, quãng dừng theo vị trí ngoài và `/odom`. Ghi tốc độ thực, payload, sàn, pin, bảo vệ/can thiệp. Giao diện yêu cầu nhập tốc độ mục tiêu, tải (0 nếu không có tải thêm), loại sàn và pin trước lượt D phanh; lệnh/thực tế còn được đối chiếu từ `commands.csv`/`odometry.csv` và video ngoài.
+**D4–D7 động:** dùng một MiR, một khu vực và một điều kiện sàn cố định, không tải bổ sung (0 kg); **2 tốc độ thấp × 3 lần = 6 lượt pilot**. Giao diện đặt sẵn hai trần tốc độ 0,05 và 0,10 m/s, xáo thứ tự trong từng block. Đạt tốc độ ổn định → phát cùng loại lệnh dừng → ghi đến rest. Bộ ghi hiện đánh dấu `brake_start` khi tốc độ /odom giảm ít nhất `max(0,02 m/s, 5% tốc độ trước dừng)` sau lệnh dừng; `robot_rest` khi tốc độ tịnh tiến <0,02 m/s và tốc độ quay <0,02 rad/s liên tục 0,5 s. Đây là ngưỡng khởi tạo, phải so với nhiễu trong G0 rồi khóa trước G3. Tính trễ `t_brake−t_cmd0`, thời gian dừng `t_rest−t_cmd0`, quãng dừng từ `/odom`, và ghi tốc độ thực cùng can thiệp. Tải và sàn được lấy từ cấu hình cố định; pin/firmware tự lấy từ telemetry nếu có, nếu không ghi `unknown`.
 
-**Đang thiếu:** dụng cụ tham chiếu đã hiệu chuẩn, inclinometer hoặc cách đo pitch có sai số, datum vật lý, hai mức tải/tốc độ lab cho phép và video/đo vị trí đồng bộ. Cần kiểm tra parser/collector cho mặt phẳng; detector người hiện tại không thay thế đo mặt phẳng mục tiêu.
+**Đang thiếu:** dụng cụ tham chiếu đã hiệu chuẩn, inclinometer hoặc cách đo pitch có sai số, datum vật lý và video/đo vị trí đồng bộ. Tốc độ 0,05/0,10 m/s là pilot bảo thủ, không đại diện cho các dải tải hoặc nhiều loại sàn. Cần kiểm tra parser/collector cho mặt phẳng; detector người hiện tại không thay thế đo mặt phẳng mục tiêu.
 
 Các điểm D tĩnh được ghi trong `study_measurements.csv` (pixel, số frame, pitch, offset, `g_ref`, tập calibration/test). Sau khi đóng bag, có thể trích tọa độ depth/3D tương ứng bằng:
 
@@ -124,22 +124,22 @@ Với gap động được annotation từ video ngoài, tạo hai CSV: `sync_an
 
 ## 4.1 Bộ thu tự động trong giao diện
 
-Giao diện lập **lịch phiên**, tự gán điều kiện/block/lượt, lưu trạng thái sau mỗi thao tác, kiểm tra các tệp khi kết thúc lượt và nạp hướng dẫn lượt kế tiếp. Bộ thu không tự khởi động ghi hình hoặc mở khóa chuyển động: người vận hành vẫn bấm **Bắt đầu lượt**; với lượt live, robot mặc định bị khóa và chỉ chuyển động sau thao tác mở khóa riêng. Bag RGB-D chỉ bắt đầu cùng lượt đã bấm bắt đầu, không ghi nền lúc chờ.
+Giao diện lập **lịch phiên**, tự gán điều kiện/block/lượt, lưu trạng thái sau mỗi thao tác, kiểm tra các tệp khi kết thúc lượt và nạp hướng dẫn lượt kế tiếp. Mã người, mã vận hành, môi trường, MiR, sàn và tải được điền từ cấu hình cố định. Bag RGB-D chỉ bắt đầu cùng lượt đã bấm bắt đầu, không ghi nền lúc chờ. Với lượt live, robot mặc định bị khóa; người vận hành chủ động mở khóa theo hướng dẫn và luôn giữ nút dừng vật lý trong tầm với.
 
 - **D tĩnh:** 9 lần đặt độc lập/góc camera, mỗi lượt có 4 điểm theo thứ tự khoảng cách ngẫu nhiên; tổng 36 điểm. Placement 1–2 được ghi `calibration`, placement 3 `held_out_test`. Trước khi lập phiên phải nhập bốn khoảng cách, ba pitch và số đo thực của chiều cao tâm camera/offset tới datum mép trước.
-- **D phanh:** 12 lượt theo ma trận 2 trần tốc độ × 2 mức tải × 3 lần, thứ tự được xáo trộn bên trong từng block. Trước mỗi lượt phải xác nhận pin hiện tại và vị trí tải thực; giao diện kiểm tra lệnh tuyến tính không vượt trần đã lập. Đây là pilot, không tự quyết định ngưỡng an toàn cho C.
+- **D phanh:** 6 lượt theo ma trận 2 trần tốc độ (0,05/0,10 m/s) × tải cố định 0 kg × 3 lần; cùng MiR và cùng sàn, thứ tự tốc độ được xáo trộn trong mỗi block. Tải, sàn, người tham gia và người vận hành được điền sẵn; pin/firmware ghi từ telemetry nếu có, nếu không để `unknown`. Đây là pilot, không tự quyết định ngưỡng an toàn cho C.
 - **B pilot R0:** 12 episode: ba block gồm che một phần, che kín, decoy xuất hiện trước và đối chứng không che. Đây chỉ là baseline R0, chưa phải phép so sánh R0/R1/R2. Cần người tham gia, người hỗ trợ/decoy, video ngoài và xác nhận live/safety/consent.
 - **A0, C live và so sánh R0/R1/R2:** không cho lập lịch vì các thuật toán/công cụ hoặc tham chiếu cần thiết chưa được triển khai theo kế hoạch.
 
 File tiến độ phiên dạng JSON được lưu tại `experiments/logs/four_studies/_sessions/`; sau khi đóng mỗi lượt, log riêng nằm trong `experiments/logs/four_studies/<run_id>/` và bag RGB-D của lượt nằm cạnh file phiên. Khi khởi động lại, phiên chưa xong được khôi phục; lượt đang ghi được đánh dấu gián đoạn để người vận hành thử lại hoặc bỏ qua có lý do. Lượt lỗi được giữ nguyên, không ghi đè. Lượt chỉ tự chuyển tiếp khi bộ kiểm tra cấu trúc/dữ liệu đạt.
 
-Trước khi lập bất kỳ phiên pilot nào, giao diện đòi G0 dry-run và G1 live đạt với cùng hash code/model; đồng thời yêu cầu checklist, RGB-D bật trước khi mở app và metadata thiết bị. Đây là cổng vận hành; nó không chứng minh rằng phép đo ngoài đã hiệu chuẩn. Chạy G0/G1 và pilot trên thiết bị vẫn phải được thực hiện riêng, theo kiểm soát của người vận hành.
+Trước khi lập bất kỳ phiên pilot nào, giao diện đòi G0 dry-run và G1 live đạt với cùng hash code/model. Checklist code, timestamp, bag, ghép frame–lệnh–/odom và dung lượng được tự đối chiếu; GUI tự điền cấu hình LAB01/MIR100-01, sàn cố định và 0 kg tải thêm. Pin/firmware không có telemetry sẽ được ghi `unknown`, không yêu cầu nhập tay. Đây là cổng vận hành; nó không chứng minh rằng phép đo ngoài đã hiệu chuẩn. Chạy G0/G1 và pilot trên thiết bị vẫn phải được thực hiện riêng, theo hướng dẫn trên giao diện.
 
 ## 5. Đánh giá trạng thái code sau khi chuẩn bị collector
 
 | Phần | Hiện có | Cần làm trước khi dùng làm dữ liệu chính |
 |---|---|---|
-| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger có UTC/monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements; G1/pilot gate đọc log G0/G1 cùng hash code/model; bag chỉ ghi trong lượt được bắt đầu | G0 cần chạy để xác nhận timestamp, bag và overhead; dấu sự kiện gesture/mất dấu/nhận lại được tự ghi từ telemetry, không yêu cầu video ngoài; checkbox an toàn/đồng thuận ở các lượt live vẫn do người vận hành xác nhận |
+| RGB-D, frame, lệnh, `/odom`, sự kiện | Logger có UTC/monotonic receive time, frame/decision IDs, stage timing, CSV sự kiện, gap reference và study measurements; G1/pilot gate đọc log G0/G1 cùng hash code/model; bag chỉ ghi trong lượt được bắt đầu | G0 tự xác nhận checksum, timestamp, bag và liên kết frame–lệnh–/odom; G1 tự ghi cử chỉ DỪNG và mốc odometry. Cấu hình lab/MiR/sàn/tải được điền sẵn; nút mở khóa chuyển động mỗi lượt vẫn là thao tác riêng |
 | A scheduler | S0 tuần tự hiện hữu; stage timing cơ bản đã được ghi | Chưa có replay runner, S1/S2, queue/drop/resource telemetry và công cụ nhãn cue; GUI khóa A pilot cho tới khi đủ các phần này |
 | B reacquisition | R0 hiện hữu gồm latch/10 frame; đã thêm event ReID/identity/resume cơ bản | R1/R2 chưa có; cần xác nhận owner/decoy labels, first motion và quy trình xử lý khi không thấy mặt bằng pilot |
 | C age/braking | P hiện tại | Chưa có giới hạn từ tuổi ảnh/phanh; cần D pilot + ground truth rồi mới cài B1–B3 |

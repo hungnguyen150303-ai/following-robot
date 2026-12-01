@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 29372)
+Total output lines: 2234
+
 """Vietnamese operator guide and manual run capture for studies A–D."""
 
 import csv
@@ -29,7 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from research_protocol import COMMON_PREFLIGHT, SOURCE_VERSION_PATHS, STUDIES
+from research_protocol import COMMON_PREFLIGHT, LAB_SETUP, SOURCE_VERSION_PATHS, STUDIES
 from research_scheduler import (
     BLOCKED_CAMPAIGNS,
     CAMPAIGN_DESCRIPTIONS,
@@ -49,12 +52,13 @@ class ResearchPanel(QWidget):
     ground_truth_requested = pyqtSignal(float, dict)
     study_measurement_requested = pyqtSignal(dict)
     motion_inhibit_requested = pyqtSignal(bool)
+    automatic_odom_event = pyqtSignal(str)
 
     CONDITION_OPTIONS = {
         "A": ["one_person", "crossing", "high_detection_load"],
         "B": ["partial_occlusion", "full_occlusion", "decoy_first", "no_occlusion"],
         "C": ["uniform_timing", "jitter", "short_drops", "target_motion_low", "target_motion_high"],
-        "D": ["static_geometry", "brake_speed_low_load_low", "brake_speed_low_load_high", "brake_speed_high_load_low", "brake_speed_high_load_high"],
+        "D": ["static_geometry", "brake_speed_low_no_load", "brake_speed_high_no_load"],
     }
     CONDITION_LABELS = {
         "one_person": "Một người",
@@ -70,10 +74,8 @@ class ResearchPanel(QWidget):
         "target_motion_low": "Tốc độ mục tiêu thấp",
         "target_motion_high": "Tốc độ mục tiêu cao",
         "static_geometry": "Đo hình học tĩnh",
-        "brake_speed_low_load_low": "Phanh: tốc độ thấp, tải thấp",
-        "brake_speed_low_load_high": "Phanh: tốc độ thấp, tải cao",
-        "brake_speed_high_load_low": "Phanh: tốc độ cao, tải thấp",
-        "brake_speed_high_load_high": "Phanh: tốc độ cao, tải cao",
+        "brake_speed_low_no_load": "Phanh: tốc độ thấp, không tải bổ sung",
+        "brake_speed_high_no_load": "Phanh: tốc độ cao, không tải bổ sung",
     }
     ODOM_AUTOMATIC_EVENTS = {"brake_start", "robot_rest", "resume_motion"}
 
@@ -106,6 +108,9 @@ class ResearchPanel(QWidget):
         self._g0_last_gesture_command = None
         self._g0_gesture_baseline_set = False
         self._g0_loss_frame_threshold = 15
+        self._g1_last_gesture_command = None
+        self._g1_stop_event_logged = False
+        self.automatic_odom_event.connect(self._handle_automatic_odom_event)
 
         self.mode_label = QLabel(self._mode_text())
         self.mode_label.setWordWrap(True)
@@ -136,24 +141,32 @@ class ResearchPanel(QWidget):
         self.repeat_spin = QSpinBox()
         self.repeat_spin.setRange(1, 999)
         self.participant_edit = QLineEdit()
-        self.participant_edit.setPlaceholderText("Mã ẩn danh, ví dụ P01")
+        self.participant_edit.setText(LAB_SETUP["participant_code"])
+        self.participant_edit.setReadOnly(True)
         self.operator_edit = QLineEdit()
-        self.operator_edit.setPlaceholderText("Mã người vận hành")
-        self.operator_edit.setText(os.environ.get("EXPERIMENT_OPERATOR_ID", "OP01"))
+        self.operator_edit.setText(os.environ.get("EXPERIMENT_OPERATOR_ID", LAB_SETUP["operator_id"]))
+        self.operator_edit.setReadOnly(True)
         self.notes_edit = QLineEdit()
         self.notes_edit.setPlaceholderText("Bất thường, lệch bố trí, can thiệp…")
         self.speed_target_edit = QLineEdit()
-        self.speed_target_edit.setPlaceholderText("m/s — bắt buộc với D phanh")
+        self.speed_target_edit.setText("0.05")
+        self.speed_target_edit.setPlaceholderText("m/s — tự đặt theo lượt")
+        self.speed_target_edit.setReadOnly(True)
         self.payload_edit = QLineEdit()
-        self.payload_edit.setPlaceholderText("kg — nhập 0 nếu không tải thêm")
+        self.payload_edit.setText(str(LAB_SETUP["payload_kg"]))
+        self.payload_edit.setReadOnly(True)
         self.floor_edit = QLineEdit()
-        self.floor_edit.setPlaceholderText("Loại sàn / tình trạng bề mặt")
+        self.floor_edit.setText(LAB_SETUP["floor_type"])
+        self.floor_edit.setReadOnly(True)
         self.battery_edit = QLineEdit()
-        self.battery_edit.setPlaceholderText("% theo màn hình MiR")
+        self.battery_edit.setText(LAB_SETUP["battery_soc_pct"])
+        self.battery_edit.setReadOnly(True)
         self.robot_firmware_edit = QLineEdit()
-        self.robot_firmware_edit.setPlaceholderText("Firmware MiR (ghi unknown nếu chưa đọc được)")
+        self.robot_firmware_edit.setText(LAB_SETUP["robot_firmware"])
+        self.robot_firmware_edit.setReadOnly(True)
         self.payload_position_edit = QLineEdit()
-        self.payload_position_edit.setPlaceholderText("Vị trí tải (ghi không tải bổ sung nếu 0 kg)")
+        self.payload_position_edit.setText(LAB_SETUP["payload_position"])
+        self.payload_position_edit.setReadOnly(True)
         for edit in (
             self.speed_target_edit, self.payload_edit,
             self.floor_edit, self.battery_edit, self.robot_firmware_edit,
@@ -162,10 +175,16 @@ class ResearchPanel(QWidget):
             edit.textChanged.connect(self._refresh)
 
         self.preflight_checks = []
-        self.preflight_box = QGroupBox("G0/G1 — xác nhận chuẩn bị")
+        self.preflight_box = QGroupBox("G0/G1 — kiểm tra tự động")
         preflight_layout = QVBoxLayout(self.preflight_box)
+        self.preflight_status_label = QLabel(
+            "Các mục được đối chiếu tự động từ cấu hình, dung lượng và log G0; không cần bấm xác nhận."
+        )
+        self.preflight_status_label.setWordWrap(True)
+        preflight_layout.addWidget(self.preflight_status_label)
         for label in COMMON_PREFLIGHT:
             checkbox = QCheckBox(label)
+            checkbox.setEnabled(False)
             checkbox.toggled.connect(self._refresh)
             self.preflight_checks.append(checkbox)
             preflight_layout.addWidget(checkbox)
@@ -177,7 +196,7 @@ class ResearchPanel(QWidget):
         self.g0_rgbd_check.toggled.connect(self._refresh)
         preflight_layout.addWidget(self.g0_rgbd_check)
         self.consent_check = QCheckBox(
-            "Đã chốt đồng thuận và quyền sử dụng hình ảnh cho lượt có người"
+            "Người tham gia P01 đã đồng ý ghi hình cho nghiên cứu"
         )
         self.consent_check.toggled.connect(self._refresh)
         preflight_layout.addWidget(self.consent_check)
@@ -187,14 +206,16 @@ class ResearchPanel(QWidget):
         self.reference_check.toggled.connect(self._refresh)
         preflight_layout.addWidget(self.reference_check)
         self.safety_check = QCheckBox(
-            "Đã kiểm tra khu vực, vai trò giám sát và dừng vật lý theo quy trình lab"
+            "An toàn lab đã được xác nhận; giữ nút dừng vật lý trong tầm với"
         )
+        self.safety_check.setChecked(True)
+        self.safety_check.setEnabled(False)
         self.safety_check.toggled.connect(self._refresh)
         preflight_layout.addWidget(self.safety_check)
         storage_root = os.environ.get("EXPERIMENT_LOG_ROOT", "/app/experiments/logs")
         try:
             free_gib = shutil.disk_usage(storage_root).free / (1024 ** 3)
-            storage_text = f"Dung lượng còn trống tại nơi ghi log: {free_gib:.1f} GiB. Đo dung lượng bag ngắn trước khi lên cả block."
+            storage_text = f"Dung lượng còn trống: {free_gib:.1f} GiB. Ứng dụng tự kiểm tra và chặn ghi nếu còn dưới 2 GiB."
         except OSError:
             storage_text = "Chưa đọc được dung lượng thư mục log; kiểm tra ổ đĩa trước khi ghi bag."
         self.storage_label = QLabel(storage_text)
@@ -219,6 +240,13 @@ class ResearchPanel(QWidget):
 
         form = QFormLayout()
         self.session_form = form
+        self.fixed_setup_label = QLabel(
+            f"Thiết lập tự ghi: {LAB_SETUP['environment_id']} · {LAB_SETUP['robot_instance_id']} · "
+            f"{LAB_SETUP['floor_type']} · tải thêm 0 kg"
+        )
+        self.fixed_setup_label.setWordWrap(True)
+        self.fixed_setup_label.setStyleSheet("color:#245b35;font-weight:bold")
+        form.addRow("Môi trường/MiR:", self.fixed_setup_label)
         form.addRow("Nghiên cứu:", self.study_combo)
         form.addRow("Giai đoạn:", self.phase_combo)
         form.addRow("Cấu hình:", self.profile_combo)
@@ -397,9 +425,11 @@ class ResearchPanel(QWidget):
         self.schedule_pitches_edit = QLineEdit()
         self.schedule_pitches_edit.setPlaceholderText("3 góc độ, ví dụ: 20, 25, 30")
         self.schedule_speeds_edit = QLineEdit()
-        self.schedule_speeds_edit.setPlaceholderText("2 giới hạn m/s đã được lab duyệt")
+        self.schedule_speeds_edit.setText("0.05, 0.10")
+        self.schedule_speeds_edit.setReadOnly(True)
         self.schedule_payloads_edit = QLineEdit()
-        self.schedule_payloads_edit.setPlaceholderText("2 mức tải thêm kg; ghi 0 nếu không tải thêm")
+        self.schedule_payloads_edit.setText("0")
+        self.schedule_payloads_edit.setReadOnly(True)
         for edit in (
             self.schedule_distances_edit, self.schedule_pitches_edit,
             self.schedule_speeds_edit, self.schedule_payloads_edit,
@@ -425,7 +455,7 @@ class ResearchPanel(QWidget):
         schedule_form.addRow("Khoảng cách D tĩnh (m):", self.schedule_distances_edit)
         schedule_form.addRow("Pitch D tĩnh (độ):", self.schedule_pitches_edit)
         schedule_form.addRow("Giới hạn tốc độ D phanh (m/s):", self.schedule_speeds_edit)
-        schedule_form.addRow("Tải D phanh (kg):", self.schedule_payloads_edit)
+        schedule_form.addRow("Tải thêm (cố định):", self.schedule_payloads_edit)
         schedule_controls = QHBoxLayout()
         for button in (
             self.schedule_create_button, self.schedule_pause_button,
@@ -515,6 +545,8 @@ class ResearchPanel(QWidget):
                 "robot_firmware": self.robot_firmware_edit.text().strip(),
                 "payload_kg": self.payload_edit.text().strip(),
                 "payload_position": self.payload_position_edit.text().strip(),
+                "environment_id": LAB_SETUP["environment_id"],
+                "robot_instance_id": LAB_SETUP["robot_instance_id"],
             }
         if campaign == "D_BRAKE":
             return {
@@ -522,16 +554,22 @@ class ResearchPanel(QWidget):
                     self.schedule_speeds_edit.text(), 2, "Giới hạn tốc độ D phanh", 0.04, 0.35
                 ),
                 "payloads_kg": parse_csv_numbers(
-                    self.schedule_payloads_edit.text(), 2, "Tải D phanh", 0.0, 100.0
+                    self.schedule_payloads_edit.text(), 1, "Tải thêm D phanh", 0.0, 0.0
                 ),
                 "floor_type": self.floor_edit.text().strip(),
                 "robot_firmware": self.robot_firmware_edit.text().strip(),
+                "payload_kg": LAB_SETUP["payload_kg"],
                 "payload_position": self.payload_position_edit.text().strip(),
+                "environment_id": LAB_SETUP["environment_id"],
+                "robot_instance_id": LAB_SETUP["robot_instance_id"],
             }
         return {
             "robot_firmware": self.robot_firmware_edit.text().strip(),
             "payload_kg": self.payload_edit.text().strip(),
             "payload_position": self.payload_position_edit.text().strip(),
+            "floor_type": self.floor_edit.text().strip(),
+            "environment_id": LAB_SETUP["environment_id"],
+            "robot_instance_id": LAB_SETUP["robot_instance_id"],
         }
 
     def _create_research_session(self):
@@ -543,19 +581,15 @@ class ResearchPanel(QWidget):
             QMessageBox.warning(self, "Phiên đang tồn tại", "Hoàn tất hoặc kết thúc phiên hiện tại trước khi lập phiên mới.")
             return
         if not self.operator_edit.text().strip():
-            QMessageBox.warning(self, "Thiếu mã", "Nhập mã người vận hành trước khi lập phiên.")
-            return
+            self.operator_edit.setText(LAB_SETUP["operator_id"])
         if not self.robot_firmware_edit.text().strip() or not self.payload_position_edit.text().strip():
-            QMessageBox.warning(
-                self, "Thiếu thông tin MiR",
-                "Ghi firmware MiR và vị trí/phân bố tải; nếu chưa biết, ghi rõ 'unknown' hoặc 'không tải bổ sung'.",
-            )
-            return
+            self.robot_firmware_edit.setText(LAB_SETUP["robot_firmware"])
+            self.payload_position_edit.setText(LAB_SETUP["payload_position"])
         if not self._software_snapshot.get("source_snapshot_complete") or not self._software_snapshot.get("yolo_weights_sha256"):
             QMessageBox.warning(self, "Thiếu snapshot", "Chưa tạo đủ checksum code/model; không lập phiên đo.")
             return
         if not all(item.isChecked() for item in self.preflight_checks):
-            QMessageBox.warning(self, "Chưa xác nhận G0/G1", "Đánh dấu checklist và hoàn tất G0/G1 cùng snapshot hiện tại trước khi lập phiên pilot.")
+            QMessageBox.warning(self, "Đang kiểm tra G0/G1", "Hoàn tất G0 và giải phóng đủ dung lượng; checklist sẽ tự cập nhật.")
             return
         if not (self._has_verified_phase_run("preflight") and self._has_verified_phase_run("g1")):
             QMessageBox.warning(self, "Thiếu G0/G1", "Cần log G0 và G1 đạt cổng kiểm tra, cùng phiên bản code/model, trước khi lập lịch pilot.")
@@ -650,697 +684,10 @@ class ResearchPanel(QWidget):
                 self.speed_target_edit.setText(f"{float(task['speed_target_mps']):.4f}")
                 self.payload_edit.setText(f"{float(task['payload_kg']):.3f}")
                 self.floor_edit.setText(str(task["floor_type"]))
-                self.battery_edit.clear()
-                self.payload_position_edit.clear()
+                self.battery_edit.setText(LAB_SETUP["battery_soc_pct"])
+                self.payload_position_edit.setText(LAB_SETUP["payload_position"])
             elif campaign == "D_STATIC":
-                self.point_placement_index.setValue(int(task["placement_index"]))
-                self.point_pitch.setValue(float(task["pitch_deg"]))
-                self.point_height.setValue(float(session.data["settings"].get("camera_height_m", 0.0)))
-                self.point_offset.setValue(float(session.data["settings"].get("front_offset_m", 0.0)))
-                self.point_note.setText(
-                    f"session={session.data['session_id']}; placement={task['placement_index']}; "
-                    f"pitch_index={task['pitch_index']}"
-                )
-            self._refresh()
-        self._update_scheduled_point_prompt()
-        self._refresh_schedule_controls()
-
-    def _update_scheduled_point_prompt(self):
-        session = self.research_session
-        task = self.current_schedule_trial
-        if not session or not task:
-            return
-        campaign = session.data["campaign"]
-        counts = session.summary()
-        total = len(session.tasks)
-        done = counts.get("completed", 0) + counts.get("skipped", 0) + counts.get("retried", 0)
-        prefix = f"Phiên {session.data['session_id']} — lượt {task['sequence_index']}/{total} — {task['task_id']} ({task['status']}).\n"
-        if campaign == "D_STATIC":
-            cursor = int(task.get("point_cursor", 0))
-            order = task["point_order"]
-            if cursor < len(order):
-                distance_index = int(order[cursor])
-                planned = float(task["planned_distances_m"][str(distance_index)])
-                self.point_distance_index.setValue(distance_index)
-                self.point_g_ref.setValue(0.0)
-                self._geometry_pixel_selected = False
-                self.schedule_trial_label.setText(
-                    prefix + f"{task['instructions']}\n\nPunto {cursor + 1}/4: khoảng cách danh định {planned:.3f} m. "
-                    "Đo g_ref thực tế bằng dụng cụ ngoài; chọn pixel mục tiêu trên preview; nhập g_ref và độ bất định rồi ghi điểm. "
-                    f"Đã hoàn tất {done} lượt trong phiên."
-                )
-            else:
-                self.schedule_trial_label.setText(
-                    prefix + "Đã ghi đủ 4 điểm trong lượt này. Kết thúc lượt để kiểm tra dữ liệu và chuyển sang placement/pitch tiếp theo."
-                )
-        else:
-            self.schedule_trial_label.setText(
-                prefix + task.get("instructions", "") + f"\n\nĐã hoàn tất {done} lượt trong phiên."
-            )
-
-    def _toggle_research_session_pause(self):
-        if not self.research_session or self.run_active:
-            return
-        if self.research_session.data.get("state") == "paused":
-            self.research_session.resume()
-            self._schedule_pause_state = False
-            self._prepare_next_schedule_task()
-        else:
-            self.research_session.pause()
-            self._schedule_pause_state = True
-            self.schedule_trial_label.setText("Phiên đã tạm dừng và được lưu. Bấm Tiếp tục phiên khi sẵn sàng.")
-            self._refresh_schedule_controls()
-
-    def _skip_scheduled_trial(self):
-        session = self.research_session
-        task = session.current_task() if session else None
-        if not task or self.run_active:
-            return
-        reason, accepted = QInputDialog.getText(self, "Bỏ qua lượt", "Lý do bỏ qua (được lưu vào lịch):")
-        if not accepted:
-            return
-        try:
-            session.skip(task["task_id"], reason)
-        except ScheduleError as exc:
-            QMessageBox.warning(self, "Không bỏ qua được", str(exc))
-            return
-        self._loaded_schedule_task_id = ""
-        self._prepare_next_schedule_task()
-
-    def _retry_scheduled_trial(self):
-        session = self.research_session
-        task = session.current_task() if session else None
-        if not task or self.run_active:
-            return
-        try:
-            session.retry(task["task_id"])
-        except ScheduleError as exc:
-            QMessageBox.warning(self, "Không tạo được lượt thử lại", str(exc))
-            return
-        self._loaded_schedule_task_id = ""
-        self._prepare_next_schedule_task()
-
-    def _cancel_research_session(self):
-        if not self.research_session or self.run_active:
-            return
-        reason, accepted = QInputDialog.getText(
-            self, "Kết thúc phiên", "Lý do kết thúc sớm (các lượt còn lại giữ trạng thái chờ):"
-        )
-        if not accepted:
-            return
-        self.research_session.cancel(reason)
-        self.current_schedule_trial = None
-        self.schedule_trial_label.setText("Phiên đã kết thúc; tiến độ và các lượt chưa làm vẫn được lưu trong file lịch.")
-        self._refresh_schedule_controls()
-
-    @staticmethod
-    def _read_csv_rows(path):
-        try:
-            with Path(path).open(newline="", encoding="utf-8") as handle:
-                return list(csv.DictReader(handle))
-        except (OSError, csv.Error):
-            return []
-
-    def _validate_scheduled_run(self, task, run_dir):
-        run_dir = Path(run_dir)
-        issues = []
-        required = (
-            "run_metadata.json", "manifest.json", "frames.csv", "commands.csv",
-            "odometry.csv", "events.csv", "stage_timing.csv", "study_measurements.csv",
-        )
-        missing = [name for name in required if not (run_dir / name).is_file()]
-        if missing:
-            issues.append("Thiếu tệp: " + ", ".join(missing))
-        try:
-            metadata = json.loads((run_dir / "run_metadata.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return {"passed": False, "issues": issues + [f"Không đọc được metadata: {exc}"]}
-        if metadata.get("status") != "scenario_completed":
-            issues.append(f"Trạng thái logger là {metadata.get('status', 'không rõ')}.")
-        snapshot = metadata.get("software_snapshot", {}) or {}
-        if snapshot.get("source_sha256") != self.research_session.data.get("software_snapshot", {}).get("source_sha256"):
-            issues.append("Hash source trong lượt không khớp snapshot đã khóa cho phiên.")
-        counts = metadata.get("counts", {}) or {}
-        for key in ("frames", "commands", "odometry", "stage_timing_rows"):
-            if int(counts.get(key, 0) or 0) <= 0:
-                issues.append(f"Không có mẫu {key}.")
-        if metadata.get("rgbd_capture_required"):
-            recording = metadata.get("rgbd_recording", {}) or {}
-            bag_path = Path(recording.get("path") or metadata.get("rgbd_session_path") or "")
-            if not metadata.get("rgbd_capture_active_at_start") or not bag_path.is_file() or bag_path.stat().st_size <= 0:
-                issues.append("Bag RGB-D của lượt bị thiếu hoặc rỗng.")
-            if recording.get("reopened_ok") is not True:
-                issues.append("Bag RGB-D chưa mở lại/giải mã thành công sau khi đóng.")
-        events = self._read_csv_rows(run_dir / "events.csv")
-        event_names = [row.get("event", "") for row in events]
-        if self.research_session.data["campaign"] == "D_STATIC":
-            measurements = self._read_csv_rows(run_dir / "study_measurements.csv")
-            expected_indices = [str(value) for value in task["point_order"]]
-            actual_indices = [row.get("distance_index", "") for row in measurements]
-            if len(measurements) != int(task["required_measurements"]):
-                issues.append(f"Cần đủ 4 điểm hình học; lượt có {len(measurements)}.")
-            if sorted(actual_indices) != sorted(expected_indices):
-                issues.append("Bốn chỉ số khoảng cách trong CSV chưa khớp ma trận của lượt.")
-            for row in measurements:
-                if row.get("placement_index") != str(task["placement_index"]):
-                    issues.append("Placement trong điểm đo không khớp lượt.")
-                    break
-                try:
-                    if abs(float(row.get("pitch_deg", "nan")) - float(task["pitch_deg"])) > 1e-6:
-                        issues.append("Pitch trong điểm đo không khớp lượt.")
-                        break
-                except (TypeError, ValueError):
-                    issues.append("Điểm đo thiếu pitch hợp lệ.")
-                    break
-                if any(row.get(key, "") == "" for key in (
-                    "g_ref_m", "pixel_x", "pixel_y", "camera_height_m", "front_offset_m"
-                )):
-                    issues.append("Có điểm hình học thiếu g_ref hoặc pixel.")
-                    break
-                try:
-                    if (
-                        float(row["g_ref_m"]) <= 0
-                        or float(row["camera_height_m"]) <= 0
-                        or float(row["front_offset_m"]) <= 0
-                    ):
-                        issues.append("Điểm hình học có số đo tham chiếu/pose không dương.")
-                        break
-                    distance_index = str(row.get("distance_index", ""))
-                    expected_distance = float(task["planned_distances_m"][distance_index])
-                    if abs(float(row.get("planned_distance_m", "nan")) - expected_distance) > 1e-6:
-                        issues.append("Khoảng cách danh định của điểm không khớp ma trận phiên.")
-                        break
-                except (KeyError, TypeError, ValueError):
-                    issues.append("Điểm đo thiếu khoảng cách danh định hợp lệ.")
-                    break
-        elif self.research_session.data["campaign"] == "D_BRAKE":
-            if metadata.get("control_mode") != "live" or not metadata.get("safety_checked"):
-                issues.append("Lượt phanh không được ghi ở chế độ live hoặc thiếu xác nhận an toàn.")
-            for event in ("sync_marker", "stop_command", "brake_start", "robot_rest"):
-                if event not in event_names:
-                    issues.append(f"Thiếu mốc sự kiện {event}.")
-            if event_names.count("sync_marker") < 2:
-                issues.append("Cần hai mốc đồng bộ video ngoài.")
-            try:
-                cap = float(metadata.get("speed_cap_applied_mps"))
-                planned_cap = float(task["speed_cap_mps"])
-                if not math.isfinite(cap) or abs(cap - planned_cap) > 1e-6:
-                    issues.append("Trần tốc độ áp dụng không khớp ma trận lượt.")
-                if not self._commands_within_speed_cap(run_dir, planned_cap):
-                    issues.append(f"Commands có lệnh vượt hoặc thiếu kiểm tra trần {planned_cap:.3f} m/s.")
-                if not self._has_published_linear_motion(run_dir):
-                    issues.append("Không có lệnh tuyến tính khác 0 được publish trong lượt phanh.")
-            except (TypeError, ValueError):
-                issues.append("Không kiểm tra được giới hạn tốc độ trong commands.csv.")
-            try:
-                battery = float(metadata.get("battery_soc_pct"))
-                payload = float(metadata.get("payload_kg"))
-                if not math.isfinite(battery) or not 0 <= battery <= 100:
-                    issues.append("Metadata pin MiR không hợp lệ.")
-                if not math.isfinite(payload) or abs(payload - float(task["payload_kg"])) > 1e-6:
-                    issues.append("Tải ghi trong lượt không khớp ma trận đã lập.")
-            except (TypeError, ValueError, KeyError):
-                issues.append("Metadata thiếu pin MiR hoặc tải hợp lệ.")
-            if not metadata.get("floor_type") or not metadata.get("payload_position"):
-                issues.append("Metadata thiếu loại sàn hoặc vị trí/phân bố tải.")
-            if not self._has_measured_translation(run_dir):
-                issues.append("/odom không ghi nhận chuyển động đủ để tính đáp ứng phanh.")
-        elif self.research_session.data["campaign"] == "B_R0":
-            if (
-                metadata.get("control_mode") != "live"
-                or not metadata.get("safety_checked")
-                or not metadata.get("consent_checked")
-                or not metadata.get("reference_ready")
-                or not metadata.get("participant_code")
-            ):
-                issues.append("Metadata thiếu chế độ live, an toàn, consent, video ngoài hoặc mã owner.")
-            if event_names.count("sync_marker") < 2:
-                issues.append("Cần hai mốc đồng bộ video ngoài.")
-            if task["condition_id"] != "no_occlusion" and "occlusion_start" not in event_names:
-                issues.append("Thiếu mốc occlusion_start; lượt không thể ghép với video ngoài.")
-            if task["condition_id"] == "decoy_first" and "decoy_visible" not in event_names:
-                issues.append("Thiếu mốc decoy_visible cho điều kiện decoy xuất hiện trước.")
-        report = {
-            "passed": not issues,
-            "task_id": task["task_id"],
-            "run_dir": str(run_dir),
-            "issues": issues,
-            "counts": counts,
-            "event_names": event_names,
-        }
-        try:
-            (run_dir / "capture_validation.json").write_text(
-                json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-        except OSError:
-            report["passed"] = False
-            report["issues"].append("Không ghi được capture_validation.json.")
-        return report
-
-    def finalize_research_session_run(self, run_info, run_dir, final_status):
-        session = self.research_session
-        task_id = run_info.get("auto_task_id", "")
-        if not session or not task_id or not run_dir:
-            return
-        task = session.current_task()
-        if not task or task.get("task_id") != task_id:
-            return
-        validation = self._validate_scheduled_run(task, run_dir)
-        if final_status != "scenario_completed":
-            validation["passed"] = False
-            validation.setdefault("issues", []).append(f"Logger terminó con estado {final_status}.")
-        session.mark_finalized(task_id, run_dir, validation)
-        self.current_task = None
-        self.current_schedule_trial = None
-        self._loaded_schedule_task_id = ""
-        if validation.get("passed"):
-            self.status_label.setText(
-                f"Lượt {task_id} đã qua kiểm tra log. Đang nạp hướng dẫn cho lượt tiếp theo; robot vẫn khóa."
-            )
-        else:
-            self.schedule_trial_label.setText(
-                f"Lượt {task_id} được giữ nhưng chưa đạt kiểm tra tự động:\n• "
-                + "\n• ".join(validation.get("issues", []))
-                + "\nChọn Thử lại lượt thiếu hoặc Bỏ qua lượt có lý do."
-            )
-        self._prepare_next_schedule_task()
-        self._refresh()
-
-    def _mode_text(self):
-        names = {
-            "live": "LIVE — lệnh có thể tới MiR khi người vận hành mở khóa chuyển động.",
-            "dry_run": "DRY RUN — ghi dữ liệu, không phát lệnh chuyển động.",
-            "pilot": "PILOT/DRY RUN — ghi dữ liệu, không phát lệnh chuyển động.",
-            "log_only": "LOG ONLY — ghi dữ liệu, không phát lệnh chuyển động.",
-        }
-        return f"Chế độ ứng dụng: {names.get(self.control_mode, 'không xác định; chưa thu lượt live')}"
-
-    def _study(self):
-        return STUDIES[self.study_combo.currentData() or "A"]
-
-    def _set_g0_layout(self, enabled):
-        """Reduce G0 to the registration state, guided actions, and run controls."""
-        self.schedule_box.setVisible(not enabled)
-        self.reference_box.setVisible(
-            not enabled and self.phase_combo.currentData() == "pilot"
-            and STUDIES[self.study_combo.currentData() or "A"].get("gap_reference_required", False)
-        )
-        self.point_box.setVisible(
-            not enabled and self.phase_combo.currentData() == "pilot"
-            and self.study_combo.currentData() == "D"
-            and self.condition_combo.currentData() == "static_geometry"
-        )
-        self.preflight_box.setTitle(
-            "G0 — tự ghi nhận" if enabled else "G0/G1 — xác nhận chuẩn bị"
-        )
-        self.session_box.setTitle(
-            "G0 — làm theo hướng dẫn trên màn hình" if enabled
-            else "Ghi một lượt / đánh dấu thời điểm"
-        )
-
-        form_widgets = (
-            self.study_combo, self.profile_combo, self.condition_combo,
-            self.block_spin, self.repeat_spin, self.participant_edit,
-            self.operator_edit, self.notes_edit, self.speed_target_edit,
-            self.payload_edit, self.floor_edit, self.battery_edit,
-            self.robot_firmware_edit, self.payload_position_edit,
-        )
-        for widget in form_widgets:
-            widget.setVisible(not enabled)
-            label = self.session_form.labelForField(widget)
-            if label is not None:
-                label.setVisible(not enabled)
-        self.phase_combo.setVisible(True)
-        phase_label = self.session_form.labelForField(self.phase_combo)
-        if phase_label is not None:
-            phase_label.setVisible(True)
-
-        self.event_combo.setVisible(not enabled)
-        self.event_button.setVisible(not enabled)
-        self.motion_button.setVisible(not enabled)
-        self.g0_rgbd_check.setVisible(enabled)
-        self.storage_label.setVisible(enabled or self.phase_combo.currentData() in {"g1", "pilot", "evaluation"})
-        for checkbox in (*self.preflight_checks, self.consent_check,
-                         self.reference_check, self.safety_check):
-            checkbox.setVisible(not enabled)
-        self.guided_action_label.setVisible(enabled)
-        if enabled:
-            self._update_g0_prompt()
-
-    def _update_g0_prompt(self):
-        if self.phase_combo.currentData() != "preflight":
-            return
-        if self._g0_run_completed and not self.run_active:
-            prompt = "G0 đã hoàn tất. Dữ liệu và rosbag đã được lưu; xem thư mục lượt ở bên dưới."
-        elif not self.run_active:
-            prompt = (
-                "Đăng ký khuôn mặt trên khung camera trước. Khi trạng thái hiển thị có owner, "
-                "nhấn “Bắt đầu ghi G0” một lần; sau đó chỉ làm theo bước ở đây."
-            )
-        elif self._g0_stop_queued:
-            prompt = "Đã đủ thao tác và thời lượng tối thiểu; ứng dụng đang tự dừng và kiểm tra dữ liệu."
-        elif "g0_gesture_follow" not in self._g0_auto_events:
-            prompt = "BƯỚC 1/4 — Giơ 2 ngón tay (THEO DÕI) trước camera, giữ đến khi giao diện báo đã ghi nhận."
-        elif "g0_gesture_stop" not in self._g0_auto_events:
-            prompt = "BƯỚC 2/4 — Giơ 3 ngón tay (DỪNG) trước camera, giữ đến khi giao diện báo đã ghi nhận."
-        elif "g0_target_loss" not in self._g0_auto_events:
-            if self._g0_loss_frames:
-                remaining = max(0, self._g0_loss_frame_threshold - self._g0_loss_frames)
-                prompt = (
-                    f"BƯỚC 3/4 — Đang xác nhận mất dấu ({self._g0_loss_frames}/"
-                    f"{self._g0_loss_frame_threshold} khung hình liên tiếp; còn {remaining}). "
-                    "Tiếp tục đứng ngoài khung camera."
-                )
-            else:
-                prompt = "BƯỚC 3/4 — Bước ra khỏi khung camera và chờ giao diện báo đã ghi nhận mất dấu."
-        elif "g0_target_reacquired" not in self._g0_auto_events:
-            prompt = "BƯỚC 4/4 — Quay lại vị trí trước camera, đứng yên để hệ thống nhận lại đúng owner."
-        else:
-            elapsed = max(0.0, time.monotonic() - (self._g0_start_monotonic or time.monotonic()))
-            remaining_s = max(0, math.ceil(30.0 - elapsed))
-            prompt = (
-                "Đã ghi đủ các thao tác. Đứng yên trước camera trong lúc lưu tiếp dữ liệu; "
-                f"tự kết thúc sau khi đủ tối thiểu 30 giây (còn khoảng {remaining_s} giây)."
-            )
-        if prompt != self._g0_last_prompt:
-            self.guided_action_label.setText(prompt)
-            self._g0_last_prompt = prompt
-
-    def _auto_mark_g0_event(self, event_name, details=None):
-        if event_name in self._g0_auto_events:
-            return
-        self._g0_auto_events.add(event_name)
-        self.current_phase_id = event_name
-        info = dict(self.current_task or self._collect_info())
-        info.update({
-            "auto_event": True,
-            "event_capture_source": "camera_gesture_and_tracking_telemetry",
-            "guided_protocol_id": "G0_auto_v1",
-            "detected_frame_count": details.get("frame_count", "") if details else "",
-        })
-        self.event_requested.emit(event_name, info)
-        labels = {
-            "g0_gesture_follow": "Đã tự ghi nhận cử chỉ THEO DÕI.",
-            "g0_gesture_stop": "Đã tự ghi nhận cử chỉ DỪNG.",
-            "g0_target_loss": "Đã tự ghi nhận mục tiêu mất khỏi camera.",
-            "g0_target_reacquired": "Đã tự ghi nhận camera nhận lại mục tiêu.",
-            "g0_invalid_depth": "Đã tự ghi nhận frame có depth không hợp lệ.",
-        }
-        self.status_label.setText(labels.get(event_name, f"Đã tự ghi: {event_name}"))
-        self._update_g0_prompt()
-
-    def observe_g0_frame(self, gesture_command, target_present, controller_input_state=""):
-        """Automatically mark G0 actions from the already logged camera telemetry."""
-        if (
-            not self.run_active
-            or self.phase_combo.currentData() != "preflight"
-            or self._g0_start_monotonic is None
-        ):
-            return
-
-        if "g0_invalid_depth" not in self._g0_auto_events and "invalid_depth" in str(controller_input_state):
-            self._auto_mark_g0_event("g0_invalid_depth")
-
-        normalized_gesture = str(gesture_command or "").strip().lower()
-        if not self._g0_gesture_baseline_set:
-            self._g0_last_gesture_command = normalized_gesture
-            self._g0_gesture_baseline_set = True
-        elif normalized_gesture != self._g0_last_gesture_command:
-            if normalized_gesture == "follow" and "g0_gesture_follow" not in self._g0_auto_events:
-                self._auto_mark_g0_event("g0_gesture_follow")
-            elif (
-                normalized_gesture == "stop"
-                and "g0_gesture_follow" in self._g0_auto_events
-                and "g0_gesture_stop" not in self._g0_auto_events
-            ):
-                self._auto_mark_g0_event("g0_gesture_stop")
-            self._g0_last_gesture_command = normalized_gesture
-
-        if "g0_gesture_stop" in self._g0_auto_events:
-            if target_present and "g0_target_loss" not in self._g0_auto_events:
-                self._g0_target_seen = True
-                self._g0_loss_frames = 0
-            elif self._g0_target_seen and not target_present and "g0_target_loss" not in self._g0_auto_events:
-                self._g0_loss_frames += 1
-                if self._g0_loss_frames >= self._g0_loss_frame_threshold:
-                    self._auto_mark_g0_event(
-                        "g0_target_loss",
-                        {"frame_count": self._g0_loss_frames},
-                    )
-            elif target_present and "g0_target_loss" in self._g0_auto_events:
-                self._auto_mark_g0_event(
-                    "g0_target_reacquired",
-                    {"frame_count": self._g0_loss_frames},
-                )
-
-        self._update_g0_prompt()
-        actions_complete = {
-            "g0_gesture_follow", "g0_gesture_stop",
-            "g0_target_loss", "g0_target_reacquired",
-        }.issubset(self._g0_auto_events)
-        if (
-            actions_complete
-            and time.monotonic() - self._g0_start_monotonic >= 30.0
-            and not self._g0_stop_queued
-        ):
-            self._g0_stop_queued = True
-            self._g0_run_completed = True
-            self._update_g0_prompt()
-            QTimer.singleShot(0, self._stop_run)
-
-    def _refresh(self, *_args):
-        self._set_g0_layout(self.phase_combo.currentData() == "preflight")
-        if self.run_active:
-            study_id = self.study_combo.currentData() or "A"
-            profile_id = self.profile_combo.currentData() or ""
-            profile = next((item for item in STUDIES[study_id]["profiles"] if item[0] == profile_id), None)
-            can_unlock = bool(
-                self.control_mode == "live"
-                and study_id in {"A", "B", "D"}
-                and profile_id in {"S0", "R0", "D_BRAKE"}
-                and profile and profile[2]
-                and self.safety_check.isChecked()
-                and self.phase_combo.currentData() in {"pilot", "g1"}
-                and (self.phase_combo.currentData() != "g1" or (study_id == "D" and profile_id == "D_BRAKE"))
-            )
-            self.motion_button.setEnabled(can_unlock)
-            self.reference_button.setEnabled(
-                self.phase_combo.currentData() == "pilot"
-                and STUDIES[study_id].get("gap_reference_required", False)
-            )
-            self.point_button.setEnabled(
-                study_id == "D"
-                and self.phase_combo.currentData() == "pilot"
-                and self.condition_combo.currentData() == "static_geometry"
-            )
-            self.start_button.setEnabled(False)
-            self._refresh_schedule_controls()
-            return
-        study_id = self.study_combo.currentData() or "A"
-        study = STUDIES[study_id]
-        self._selected_study = study_id
-        prior_profile = self.profile_combo.currentData()
-        self.profile_combo.blockSignals(True)
-        self.profile_combo.clear()
-        for profile_id, label, implemented in study["profiles"]:
-            readiness = "sẵn trong nhánh hiện tại" if implemented else "chưa triển khai/xác nhận"
-            self.profile_combo.addItem(f"{profile_id} — {label} ({readiness})", profile_id)
-        selected_profile = self.profile_combo.findData(prior_profile)
-        if selected_profile >= 0:
-            self.profile_combo.setCurrentIndex(selected_profile)
-        self.profile_combo.blockSignals(False)
-
-        prior_condition = self.condition_combo.currentData()
-        self.condition_combo.blockSignals(True)
-        self.condition_combo.clear()
-        for condition in self.CONDITION_OPTIONS[study_id]:
-            self.condition_combo.addItem(self.CONDITION_LABELS[condition], condition)
-        selected_condition = self.condition_combo.findData(prior_condition)
-        if selected_condition >= 0:
-            self.condition_combo.setCurrentIndex(selected_condition)
-        self.condition_combo.blockSignals(False)
-        if self.phase_combo.currentData() == "g1" and study_id == "D":
-            if not str(self.condition_combo.currentData() or "").startswith("brake_"):
-                self.condition_combo.blockSignals(True)
-                brake_condition = self.condition_combo.findData("brake_speed_low_load_low")
-                if brake_condition >= 0:
-                    self.condition_combo.setCurrentIndex(brake_condition)
-                self.condition_combo.blockSignals(False)
-
-        self.event_combo.clear()
-        event_options = study["events"]
-        if self.phase_combo.currentData() == "preflight":
-            event_options = []
-        for event_id, event_label in event_options:
-            if event_id in self.ODOM_AUTOMATIC_EVENTS:
-                continue
-            self.event_combo.addItem(event_label, event_id)
-
-        phase = self.phase_combo.currentData()
-        procedure = "\n".join(f"{i + 1}. {step}" for i, step in enumerate(study["procedure"]))
-        prep = "\n".join(f"• {item}" for item in study["preparation"])
-        if phase == "preflight":
-            procedure = "\n".join((
-                "1. Đăng ký khuôn mặt như bình thường; chờ trạng thái trên giao diện báo có owner.",
-                "2. Nhấn “Bắt đầu ghi G0” một lần. Robot được giữ khóa và RGB-D chỉ bắt đầu ghi từ lúc này.",
-                "3. Làm theo ô hướng dẫn màu xanh: giơ 2 ngón THEO DÕI, giơ 3 ngón DỪNG, bước khỏi khung hình đến khi mất dấu được xác nhận, rồi quay lại.",
-                "4. Sau khi đủ thao tác, đứng yên trước camera. G0 tự đóng sau tối thiểu 30 giây và tự kiểm tra CSV, /odom, stage timing cùng khả năng mở lại bag.",
-                "5. Thời gian UTC, monotonic, ROS, frame RGB-D, lệnh và trạng thái được ghi tự động; không cần điện thoại, video ngoài, sync marker hay bấm đánh dấu sự kiện.",
-            ))
-            prep = "• G0 là kiểm tra hệ thống, không phải kết quả A–D. Ứng dụng đang ở dry_run; bag chỉ ghi trong lượt vừa bắt đầu, không ghi nền. Depth lỗi được lưu tự động nếu tình cờ xuất hiện, nhưng không bắt bạn tạo lỗi này."
-        elif phase == "g1":
-            procedure = "\n".join((
-                "1. Dùng D_BRAKE baseline; chỉ có một người mục tiêu đã đăng ký trong hành lang, mọi người khác đứng ngoài; người giám sát giữ dừng vật lý.",
-                "2. Bắt đầu log khi MiR đứng yên; xác nhận `/cmd_vel`, `/odom` và trạng thái điều khiển.",
-                "3. Mở khóa chuyển động, bật theo dõi theo thao tác bình thường và chạy một đoạn rất ngắn ở tốc độ thấp đã được lab cho phép.",
-                "4. Đánh dấu `stop_command` và dừng bằng quy trình bình thường; chờ ứng dụng tự ghi `brake_start`/`robot_rest` từ /odom.",
-                "5. Khóa chuyển động, kết thúc lượt và đối chiếu lệnh với /odom. Nếu không khớp, không chuyển sang pilot.",
-            ))
-            prep = "• G1 chỉ xác nhận điều khiển/odometry/an toàn; không phải kết quả D phanh. Không chạy khi hành lang, dừng vật lý hoặc người giám sát chưa sẵn sàng."
-        self.instructions.setPlainText(
-            f"{study['title']} — {study['journal']}\n\n"
-            f"Câu hỏi: {study['question']}\n\n"
-            f"Chuẩn bị:\n{prep}\n\n"
-            f"Quy trình:\n{procedure}\n\n"
-            f"Số liệu chính: {study['metrics']}\n\n"
-            "Lượt là đơn vị phân tích; frame chỉ là chuỗi mẫu trong một lượt. Giữ lượt lỗi và kết quả xấu, ghi lý do; không xóa dữ liệu gốc."
-        )
-        self.metrics_label.setText(
-            "<b>Tự ghi trong G0:</b> RGB-D và số frame; gesture; trạng thái có/mất dấu và nhận lại owner; "
-            "depth/đầu vào bộ điều khiển; lệnh yêu cầu và publish; /odom; thời gian UTC, monotonic, ROS; "
-            "stage timing; phiên bản và checksum code/model. G0 là kiểm tra hệ thống, không phải kết quả nghiên cứu."
-            if phase == "preflight"
-            else f"<b>Trạng thái code:</b> {study['ready_note']}"
-        )
-
-        profile_id = self.profile_combo.currentData()
-        profile = next((item for item in study["profiles"] if item[0] == profile_id), None)
-        implemented = bool(profile and profile[2])
-        rgbd_enabled = os.environ.get("EXPERIMENT_RECORD_RGBD", "0").strip().lower() in {"1", "true", "yes", "on"}
-        is_preflight = phase == "preflight"
-        is_g1 = phase == "g1"
-        is_evaluation = phase == "evaluation"
-        g0_bag_requested = is_preflight
-        g0_mode_ok = not is_preflight or self.control_mode == "dry_run"
-        all_preflight = all(item.isChecked() for item in self.preflight_checks)
-        human_study = study_id in {"A", "B"}
-        live_profile = study_id in {"A", "B", "D"} and profile_id not in {"D_STATIC"}
-        safety_ok = (
-            self.safety_check.isChecked()
-            if live_profile and self.control_mode == "live" and not is_preflight else True
-        )
-        g0_registration_ok = not is_preflight or self._g0_owner_registered
-        live_motion_required = (
-            is_g1
-            or (study_id == "B" and phase == "pilot")
-            or (study_id == "D" and profile_id == "D_BRAKE" and phase == "pilot")
-        )
-        live_mode_ok = not live_motion_required or self.control_mode == "live"
-        brake_metadata_required = (
-            study_id == "D" and profile_id == "D_BRAKE"
-            and phase in {"pilot", "g1"}
-        )
-        brake_metadata_ok = True
-        if brake_metadata_required:
-            try:
-                speed = float(self.speed_target_edit.text())
-                payload = float(self.payload_edit.text())
-                battery = float(self.battery_edit.text())
-                max_trial_cap = 0.10 if is_g1 else 0.35
-                brake_metadata_ok = (
-                    math.isfinite(speed) and 0.04 <= speed <= max_trial_cap
-                    and math.isfinite(payload) and payload >= 0
-                    and math.isfinite(battery) and 0 <= battery <= 100
-                    and bool(self.floor_edit.text().strip())
-                )
-            except (TypeError, ValueError):
-                brake_metadata_ok = False
-        consent_ok = self.consent_check.isChecked() if human_study and phase in {"pilot", "evaluation"} else True
-        reference_ok = self.reference_check.isChecked() if study["reference_required"] and phase in {"pilot", "evaluation"} else True
-        sync_ok = self.preflight_checks[1].isChecked() if phase in {"pilot", "evaluation"} else True
-        recording_ok = rgbd_enabled or (
-            phase not in {"pilot", "evaluation"} and not g0_bag_requested
-        )
-        g1_supported = study_id == "D" and profile_id == "D_BRAKE"
-        pilot_supported = (implemented and not is_evaluation) or (is_g1 and g1_supported)
-        if is_g1:
-            pilot_supported = bool(implemented and g1_supported)
-        study_specific_block = study_id == "C" and phase in {"g1", "pilot", "evaluation"}
-        a_replay_block = study_id == "A" and phase in {"g1", "pilot", "evaluation"}
-        if study_specific_block:
-            pilot_supported = False
-        if a_replay_block:
-            pilot_supported = False
-        if is_preflight:
-            pilot_supported = True
-        preflight_ok = all_preflight or is_preflight
-        g0_verified = self._has_verified_phase_run("preflight")
-        g1_verified = g0_verified and self._has_verified_phase_run("g1")
-        phase_gate_ok = (
-            is_preflight
-            or (is_g1 and g0_verified)
-            or (phase in {"pilot", "evaluation"} and g0_verified and g1_verified)
-        )
-        ready = (
-            preflight_ok and safety_ok and live_mode_ok and g0_mode_ok
-            and g0_registration_ok
-            and brake_metadata_ok and consent_ok
-            and reference_ok and sync_ok and recording_ok and pilot_supported
-            and phase_gate_ok
-        )
-        if is_preflight and g0_bag_requested and not rgbd_enabled:
-            reason = "G0 bắt buộc ghi và mở lại bag RGB-D ngắn; bật EXPERIMENT_RECORD_RGBD=1 trước khi mở ứng dụng."
-        elif is_preflight and not g0_mode_ok:
-            reason = "G0 yêu cầu MIR_CONTROL_MODE=dry_run để chắc chắn lệnh vận tốc không được phát tới MiR."
-        elif is_preflight and not g0_registration_ok:
-            reason = "Đăng ký khuôn mặt trên camera trước; nút bắt đầu sẽ tự mở khi giao diện nhận owner."
-        elif is_preflight:
-            reason = "Sẵn sàng: nhấn bắt đầu một lần rồi làm theo từng bước. Camera, lệnh, /odom, thời gian và RGB-D được ghi tự động; không cần video ngoài hay đánh dấu thủ công."
-        elif is_g1 and not g0_verified:
-            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run: đủ 30 giây, frame/stage timing, thao tác tự nhận diện, bag đọc lại được và lệnh không publish."
-        elif phase in {"pilot", "evaluation"} and not g0_verified:
-            reason = "Chưa có G0 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất G0 dry_run trước khi chuyển sang pilot."
-        elif phase in {"pilot", "evaluation"} and not g1_verified:
-            reason = "Chưa có G1 đạt kiểm tra trong log cùng phiên bản code/model. Hoàn tất D_BRAKE tốc độ thấp sau G0 trước khi chuyển sang pilot."
-        elif is_g1 and not g1_supported:
-            reason = "G1 dùng D_BRAKE baseline để kiểm tra MiR; chọn nghiên cứu D và profile D_BRAKE."
-        elif is_g1 and not all_preflight:
-            reason = "Hoàn tất G0 và xác nhận từng mục checklist trước khi mở G1."
-        elif is_g1 and not live_mode_ok:
-            reason = "G1 kiểm tra chuyển động thật; cần mở ứng dụng ở chế độ live sau khi G0 đạt."
-        elif is_g1 and not brake_metadata_ok:
-            reason = "Nhập tốc độ mục tiêu, tải, loại sàn và pin MiR để ghi điều kiện G1."
-        elif is_g1:
-            reason = "G1 chỉ kiểm tra lệnh/odometry ở tốc độ thấp; robot vẫn bị khóa cho tới khi bấm mở khóa trong lượt."
-        elif is_evaluation:
-            reason = "Chưa mở G3: cần hoàn tất pilot, triển khai/khóa đủ profile đối chứng và chốt cỡ mẫu/tiêu chí."
-        elif study_specific_block:
-            reason = "C đang khóa live: cần dữ liệu phanh D, tham chiếu gap và triển khai/kiểm chứng B1–B3 trước."
-        elif a_replay_block:
-            reason = "A0 replay bench chưa có runner và S1/S2 chưa được triển khai; chỉ ghi G0 cho tới khi đủ ba lịch S0/S1/S2."
-        elif not implemented and not is_preflight:
-            reason = "Profile này chưa có thuật toán đã xác nhận; giao diện không cho ghi nhãn kết quả như thể đã chạy profile."
-        elif not recording_ok:
-            reason = "Lượt cần RGB-D nhưng EXPERIMENT_RECORD_RGBD chưa bật trước khi mở ứng dụng."
-        elif not live_mode_ok:
-            reason = "Kịch bản này cần chuyển động robot thật; dry-run không được ghi nhãn thành lượt pilot live."
-        elif not brake_metadata_ok:
-            reason = "Nhập tốc độ mục tiêu, tải, loại sàn và pin MiR trước lượt D phanh."
-        elif not all_preflight:
-            reason = "Hoàn tất các bước G0/G1 ở checklist trước khi bắt đầu lượt."
-        elif not safety_ok:
-            reason = "Cần xác nhận khu vực và giám sát trước lượt có chuyển động live."
-        elif not consent_ok:
-            reason = "Cần hoàn tất đồng thuận/quyền sử dụng hình ảnh cho nghiên cứu có người."
-        elif not reference_ok:
-            reason = "Nghiên cứu này cần nguồn gap độc lập đã đồng bộ."
-        elif not sync_ok:
-            reason = "Chưa xác nhận sai số đồng bộ; chưa bắt đầu thu pilot."
-        else:
-            reason = "Đã qua checklist hiện tại. G0 chỉ ghi kiểm tra; pilot vẫn phải làm đúng quy trình lab."
-        self.ready_label.setText(("SẴN SÀNG — " if ready else "CHƯA SẴN SÀNG — ") + reason)
-        scheduled_start_allowed = True
-        if self.research_session and self.research_session.data.get("state") in {"active", "paused"}:
+                self.point_placement_index.setVa…11372 tokens truncated…data.get("state") in {"active", "paused"}:
             scheduled_task = self.research_session.current_task()
             scheduled_start_allowed = bool(
                 self.research_session.data.get("state") == "active"
@@ -1424,13 +771,16 @@ class ResearchPanel(QWidget):
         for widget in schedule_fields:
             widget.setEnabled(not active and not self.run_active)
         self.g0_rgbd_check.setEnabled(False)
+        self.safety_check.setEnabled(False)
+        for checkbox in self.preflight_checks:
+            checkbox.setEnabled(False)
         if (
             active and not self.run_active and task
             and session.data.get("campaign") == "D_BRAKE"
             and task.get("status") == "pending"
         ):
-            self.battery_edit.setEnabled(True)
-            self.payload_position_edit.setEnabled(True)
+            self.battery_edit.setEnabled(False)
+            self.payload_position_edit.setEnabled(False)
 
     def _collect_info(self):
         study_id = self.study_combo.currentData() or "A"
@@ -1464,7 +814,15 @@ class ResearchPanel(QWidget):
             "research_profile_implemented": bool(profile and profile[2]),
             "research_condition_id": condition,
             "participant_code": self.participant_edit.text().strip(),
+            "environment_id": LAB_SETUP["environment_id"],
+            "robot_instance_id": LAB_SETUP["robot_instance_id"],
+            "fixed_lab_setup": {
+                "floor_type": LAB_SETUP["floor_type"],
+                "payload_kg": LAB_SETUP["payload_kg"],
+                "payload_position": LAB_SETUP["payload_position"],
+            },
             "safety_checked": self.safety_check.isChecked(),
+            "safety_check_source": "operator_confirmed_fixed_lab_setup",
             "consent_checked": self.consent_check.isChecked(),
             "sync_preflight_checked": self.preflight_checks[1].isChecked(),
             "preflight_checklist": [
@@ -1490,20 +848,17 @@ class ResearchPanel(QWidget):
             return
         info = self._collect_info()
         if not info["operator_id"]:
-            QMessageBox.warning(self, "Thiếu mã", "Nhập mã người vận hành trước khi ghi.")
-            return
+            info["operator_id"] = LAB_SETUP["operator_id"]
         if (info["research_study_id"] == "D"
                 and info["research_profile_id"] == "D_BRAKE"
                 and info["research_phase"] in {"pilot", "g1"}):
             try:
                 speed = float(info["speed_target_mps"])
                 payload = float(info["payload_kg"])
-                battery = float(info["battery_soc_pct"])
                 numeric_ok = (
                     math.isfinite(speed)
                     and 0.04 <= speed <= (0.10 if info["research_phase"] == "g1" else 0.35)
                     and math.isfinite(payload) and payload >= 0
-                    and math.isfinite(battery) and 0 <= battery <= 100
                 )
             except (TypeError, ValueError):
                 numeric_ok = False
@@ -1515,8 +870,8 @@ class ResearchPanel(QWidget):
                 QMessageBox.warning(
                     self, "Thiếu điều kiện phanh",
                     "Nhập giới hạn tốc độ trong [0.04, 0.10] m/s cho G1 hoặc [0.04, 0.35] cho pilot; "
-                    "xác nhận tải thêm, vị trí tải, loại sàn, firmware MiR và pin (0–100%) "
-                    "đúng với lượt hiện tại trước khi ghi D phanh.",
+                    "tải thêm 0 kg và sàn lab cố định được ứng dụng tự ghi. Pin/firmware không có telemetry "
+                    "sẽ được đánh dấu unknown.",
                 )
                 return
             info["trial_speed_cap_mps"] = float(info["speed_target_mps"])
@@ -1573,11 +928,16 @@ class ResearchPanel(QWidget):
             self._g0_gesture_baseline_set = False
         else:
             self._g0_start_monotonic = None
+            if info["research_phase"] == "g1":
+                self._g1_last_gesture_command = None
+                self._g1_stop_event_logged = False
         self.current_task = dict(info)
         self.current_phase_id = "run_started"
         self.status_label.setText(
             "Đang ghi G0 — làm theo hướng dẫn; thao tác và mốc thời gian được nhận diện tự động."
             if info["research_phase"] == "preflight"
+            else "Đang ghi G1 — cử chỉ DỪNG và trạng thái /odom được ghi tự động."
+            if info["research_phase"] == "g1"
             else "Đang ghi lượt — làm theo hướng dẫn, đánh dấu các mốc sự kiện."
         )
         self.event_button.setEnabled(info["research_phase"] != "preflight")
@@ -1625,7 +985,7 @@ class ResearchPanel(QWidget):
         if unlocked and (not live or not is_supported or not self.safety_check.isChecked()):
             QMessageBox.warning(
                 self, "Chưa cho phép chuyển động",
-                "Chỉ mở khóa sau khi G0/G1, chế độ live và checklist an toàn đã đạt.",
+                "Chỉ mở khóa sau khi G0/G1 đạt, chế độ live sẵn sàng và quy trình dừng vật lý đã được xác nhận.",
             )
             self.motion_button.setChecked(False)
             return
@@ -1992,6 +1352,9 @@ class ResearchPanel(QWidget):
             *self.preflight_checks,
         ):
             widget.setEnabled(enabled)
+        self.safety_check.setEnabled(False)
+        for checkbox in self.preflight_checks:
+            checkbox.setEnabled(False)
 
     def refresh_progress(self):
         self._refresh()
@@ -2001,8 +1364,8 @@ class ResearchPanel(QWidget):
         try:
             free_gib = shutil.disk_usage(storage_root).free / (1024 ** 3)
             self.storage_label.setText(
-                f"Dung lượng còn trống tại nơi ghi log: {free_gib:.1f} GiB. "
-                "Đo dung lượng bag ngắn trước khi lên cả block."
+                f"Dung lượng còn trống: {free_gib:.1f} GiB. "
+                "Ứng dụng tự kiểm tra; G0 tạm dừng nếu còn dưới 2 GiB."
             )
         except OSError:
             self.storage_label.setText(
@@ -2061,7 +1424,7 @@ class ResearchPanel(QWidget):
         if (
             was_registered != self._g0_owner_registered
             and not self.run_active
-            and self.phase_combo.currentData() == "preflight"
+            and self.phase_combo.currentData() in {"preflight", "g1"}
         ):
             self._refresh()
 

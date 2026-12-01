@@ -21,7 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 CAMPAIGN_DESCRIPTIONS = {
     "D_STATIC": "D tĩnh — 36 điểm (9 phiên × 4 khoảng cách)",
-    "D_BRAKE": "D phanh — 12 lượt (2 tốc độ × 2 tải × 3 lần)",
+    "D_BRAKE": "D phanh — 6 lượt (2 tốc độ × tải cố định 0 kg × 3 lần)",
     "B_R0": "B pilot R0 — 9 lượt che khuất + 3 đối chứng không che",
 }
 
@@ -108,30 +108,32 @@ def build_trials(campaign: str, settings: Dict[str, Any], seed: int) -> List[Dic
     if campaign == "D_BRAKE":
         speeds = sorted(_numeric_values(settings.get("speed_caps_mps", []), 2,
                                         "Hai giới hạn tốc độ (m/s)", 0.04, 0.35))
-        payloads = sorted(_numeric_values(settings.get("payloads_kg", []), 2,
-                                          "Hai mức tải thêm (kg)", 0.0, 100.0))
+        payloads = _numeric_values(settings.get("payloads_kg", [0.0]), 1,
+                                   "Tải thêm cố định (kg)", 0.0, 0.0)
         floor_type = str(settings.get("floor_type", "")).strip()
         if not floor_type:
             raise ScheduleError("Nhập loại sàn trước khi lập lịch D phanh.")
         for repeat in range(1, 4):
             block = []
             for speed_index, speed in enumerate(speeds, start=1):
-                for load_index, payload in enumerate(payloads, start=1):
-                    block.append({
-                        "study_id": "D", "phase": "pilot", "profile_id": "D_BRAKE",
-                        "condition_id": f"brake_speed_{'low' if speed_index == 1 else 'high'}_"
-                                        f"load_{'low' if load_index == 1 else 'high'}",
-                        "block_id": repeat, "repeat_id": repeat,
-                        "speed_target_mps": speed, "speed_cap_mps": speed,
-                        "payload_kg": payload, "floor_type": floor_type,
-                        "instructions": (
-                            f"D phanh, block {repeat}/3: dọn vùng thử đã duyệt, xác nhận tải {payload:g} kg "
-                            f"và giới hạn tốc độ {speed:g} m/s. Trước mỗi lượt, cập nhật pin MiR và vị trí tải "
-                            "đang dùng trong giao diện. Bật bám theo chỉ sau khi giám sát sẵn sàng; "
-                            "đạt chuyển động ổn định, đánh dấu stop_command, chờ brake_start/robot_rest "
-                            "từ odometry, rồi khóa chuyển động và kết thúc lượt."
-                        ),
-                    })
+                payload = payloads[0]
+                block.append({
+                    "study_id": "D", "phase": "pilot", "profile_id": "D_BRAKE",
+                    "condition_id": (
+                        f"brake_speed_{'low' if speed_index == 1 else 'high'}_no_load"
+                    ),
+                    "block_id": repeat, "repeat_id": repeat,
+                    "speed_target_mps": speed, "speed_cap_mps": speed,
+                    "payload_kg": payload, "floor_type": floor_type,
+                    "instructions": (
+                        f"D phanh, block {repeat}/3: dùng MiR và sàn lab cố định, "
+                        f"không tải bổ sung (0 kg), giới hạn tốc độ {speed:g} m/s. "
+                        "Pin được ghi tự động nếu robot cung cấp telemetry; nếu không, "
+                        "log sẽ ghi unknown. Bật bám theo chỉ sau khi giám sát sẵn sàng; "
+                        "đạt chuyển động ổn định, đánh dấu stop_command, chờ brake_start/robot_rest "
+                        "từ odometry, rồi khóa chuyển động và kết thúc lượt."
+                    ),
+                })
             rng.shuffle(block)
             trials.extend(block)
         return trials
@@ -328,4 +330,54 @@ class ResearchSession:
             "task_id": f"{task_id}-retry{retry_number}",
             "sequence_index": len(self.tasks) + 1,
             "status": "pending", "attempt": retry_number + 1,
-            "retry_of": task_id, "run
+            "retry_of": task_id, "run_id": "", "run_dir": "", "validation": None,
+            "point_cursor": 0,
+        })
+        task["status"] = "retried"
+        original_index = self.tasks.index(task)
+        self.tasks.insert(original_index + 1, duplicate)
+        for index, item in enumerate(self.tasks, start=1):
+            item["sequence_index"] = index
+        self.save()
+        return duplicate
+
+    def pause(self) -> None:
+        self.data["state"] = "paused"
+        self.save()
+
+    def resume(self) -> None:
+        self.data["state"] = "active"
+        self.save()
+
+    def cancel(self, reason: str) -> None:
+        self.data["state"] = "cancelled"
+        self.data["cancel_reason"] = str(reason).strip()
+        self.data["cancelled_at_unix"] = time.time()
+        self.save()
+
+    def finish_if_done(self) -> bool:
+        done = all(task.get("status") in self.TERMINAL_TASK_STATES for task in self.tasks)
+        if done:
+            self.data["state"] = "completed"
+            self.save()
+        return done
+
+    def summary(self) -> Dict[str, int]:
+        states = ("pending", "running", "completed", "incomplete", "interrupted", "skipped", "retried")
+        return {state: sum(task.get("status") == state for task in self.tasks) for state in states}
+
+    def _task(self, task_id: str) -> Dict[str, Any]:
+        for task in self.tasks:
+            if task.get("task_id") == task_id:
+                return task
+        raise ScheduleError(f"Không tìm thấy lượt {task_id}.")
+
+    @staticmethod
+    def _digest(value: Dict[str, Any]) -> str:
+        raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def snapshot_digest(snapshot: Dict[str, Any]) -> str:
+    raw = json.dumps(snapshot, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

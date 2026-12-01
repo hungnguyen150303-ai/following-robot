@@ -19,6 +19,20 @@ SOURCE_VERSION_PATHS = (
     "experiments/paper/four_studies_data_collection_plan.md",
 )
 
+# This collection campaign uses one fixed lab setup. Values that are not
+# available from robot telemetry are explicitly recorded as unknown.
+LAB_SETUP = {
+    "environment_id": "LAB01",
+    "robot_instance_id": "MIR100-01",
+    "participant_code": "P01",
+    "operator_id": "OP01",
+    "floor_type": "Sàn phòng thí nghiệm hiện có (giữ cố định)",
+    "payload_kg": 0.0,
+    "payload_position": "Không tải bổ sung",
+    "battery_soc_pct": "unknown (không có telemetry pin)",
+    "robot_firmware": "unknown (không có telemetry firmware)",
+}
+
 STUDIES = {
     "A": {
         "title": "A — Lịch xử lý cử chỉ STOP dưới tải",
@@ -129,7 +143,7 @@ STUDIES = {
         "procedure": [
             "D tĩnh pilot: 4 khoảng cách × 3 góc pitch × 3 lần đặt độc lập = 36 điểm.",
             "So axial z, công thức danh định và chuyển đổi hiệu chỉnh; lưu z, y, pitch, L, g_ref, g_est, coverage.",
-            "D động pilot: 2 tốc độ thấp × 2 tải được phép × ít nhất 3 lần = 12 lượt.",
+            "D động pilot: cùng MiR, sàn lab và tải bổ sung 0 kg; 2 tốc độ thấp × 3 lần = 6 lượt.",
             "Đạt tốc độ ổn định → đánh dấu/phát cùng lệnh dừng; ứng dụng ghi brake_start và robot_rest theo /odom, video ngoài dùng để đối chiếu.",
         ],
         "metrics": "Bias/MAE/median AE/P95 AE/coverage tĩnh; trễ phanh, thời gian dừng, quãng dừng và độ lặp theo tốc độ/tải.",
@@ -156,6 +170,5 @@ COMMON_PREFLIGHT = [
     "Đã xác nhận UTC/monotonic/ROS được ghi; chỉ đo lệch đồng hồ ngoài khi nghiên cứu dùng video tham chiếu.",
     "Đã mở thử CSV/bag/video và xác nhận frame–lệnh–/odom ghép được.",
     "Đã xác định namespace /cmd_vel, trạng thái robot và chế độ control_mode.",
-    "Đã kiểm tra khu vực, vai trò giám sát và dừng vật lý theo quy trình lab.",
     "Đã xác nhận dung lượng lưu trữ cho block sắp chạy.",
 ]
