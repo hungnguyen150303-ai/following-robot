@@ -1,18 +1,5 @@
 # Thu dữ liệu cho bốn nghiên cứu MiR100
 
-## Xem thử giao diện không cần thiết bị
-
-Để xem giao diện thu thập dữ liệu trước khi kết nối camera/robot, chạy cửa sổ mô phỏng riêng trên máy có PyQt5:
-
-```bash
-cd /home/hung1/robot_mir
-python3 src/collector_demo.py
-```
-
-Cửa sổ hiển thị trạng thái camera, ROS và MiR giả lập cùng hướng dẫn từng lượt theo lịch G0 → G1 → D tĩnh → D phanh → B-R0. Chọn một lộ trình, bấm **Giả lập bắt đầu thu đoạn này**, đợi thanh tiến độ hoàn tất rồi bấm **Tiếp theo — sang đoạn kế**. Có thể đặt lại hoặc chọn chiến dịch riêng để xem từng phần.
-
-Chế độ này chạy độc lập với `run_mir.sh`/Docker, không mở camera, không kết nối ROS/MiR, không phát lệnh và không tạo bag, log hay phiên thực nghiệm. Số liệu và trạng thái trên màn hình chỉ là minh họa trong bộ nhớ; không dùng cho paper.
-
 Kế hoạch thao tác hiện hành là [`paper/four_studies_data_collection_plan.md`](paper/four_studies_data_collection_plan.md). Quy trình gồm G0 kiểm tra ghi nhận, G1 kiểm tra robot ở tốc độ thấp, G2 pilot và G3 đánh giá chính. Tab E1/C1 và các tệp replay cũ chỉ phục vụ tham khảo; không dùng làm kết quả cho kế hoạch A–D.
 
 ## Thư mục dữ liệu mới

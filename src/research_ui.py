@@ -77,11 +77,10 @@ class ResearchPanel(QWidget):
     }
     ODOM_AUTOMATIC_EVENTS = {"brake_start", "robot_rest", "resume_motion"}
 
-    def __init__(self, control_mode, parent=None, demo_mode=False):
+    def __init__(self, control_mode, parent=None):
         super().__init__(parent)
         self._closing = False
         self.control_mode = control_mode
-        self.demo_mode = bool(demo_mode)
         self._software_snapshot = self._compute_current_software_snapshot()
         self.run_active = False
         self.run_started_at = None
@@ -100,8 +99,7 @@ class ResearchPanel(QWidget):
         self.mode_label = QLabel(self._mode_text())
         self.mode_label.setWordWrap(True)
         self.mode_label.setStyleSheet(
-            "font-weight:bold;color:#a65e00" if self.demo_mode
-            else "font-weight:bold;color:#b02a37" if control_mode == "live"
+            "font-weight:bold;color:#b02a37" if control_mode == "live"
             else "font-weight:bold;color:#198754"
         )
 
@@ -164,4 +162,7 @@ class ResearchPanel(QWidget):
         )
         self.g0_rgbd_check.setChecked(True)
         self.g0_rgbd_check.setEnabled(False)
-        self.g0_rgbd_check.toggled.connect(self._refres
+        self.g0_rgbd_check.toggled.connect(self._refresh)
+        preflight_layout.addWidget(self.g0_rgbd_check)
+        self.consent_check = QCheckBox(
+            "Đã chốt đ�
