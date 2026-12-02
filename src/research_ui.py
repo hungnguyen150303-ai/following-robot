@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import time
+import traceback
 from pathlib import Path
 
 from PyQt5.QtCore import QTimer, Qt, pyqtSignal
@@ -899,13 +900,25 @@ class ResearchPanel(QWidget):
         task = self.research_session.current_task()
         if not task or task.get("status") != "pending":
             return
-        self._refresh()
-        if not self.start_button.isEnabled():
-            self.schedule_trial_label.setText(
-                "Đang chờ điều kiện thu hợp lệ. Xem mục trạng thái; robot vẫn bị khóa trong D tĩnh."
+        try:
+            self._refresh()
+            if not self.start_button.isEnabled():
+                self.schedule_trial_label.setText(
+                    "Đang chờ điều kiện thu hợp lệ. Xem mục trạng thái; robot vẫn bị khóa trong D tĩnh."
+                )
+                return
+            self._start_run()
+        except Exception as exc:
+            traceback.print_exc()
+            self.motion_inhibit_requested.emit(True)
+            self.status_label.setText(
+                f"Lỗi khi tự mở lượt đo: {type(exc).__name__}: {exc}. Robot đã bị khóa."
             )
-            return
-        self._start_run()
+            self.schedule_trial_label.setText(
+                "Lượt chưa bắt đầu; dữ liệu chưa bị ghi đè. Phiên được giữ lại để xử lý sau khi sửa lỗi."
+            )
+            if self.run_active:
+                QTimer.singleShot(0, self._stop_run)
 
     def _observe_auto_brake_start(self, target_selected, distance_m):
         if not self._auto_brake_only or not self.research_session:
@@ -2416,7 +2429,8 @@ class ResearchPanel(QWidget):
         )
         if (
             self._auto_sensor_only and study_id == "D"
-            and condition_id == "static_geometry" and phase == "pilot"
+            and self.condition_combo.currentData() == "static_geometry"
+            and phase == "pilot"
         ):
             reference_ok = True
         if (
