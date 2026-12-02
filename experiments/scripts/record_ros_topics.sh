@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUN_ID="${1:-${EXPERIMENT_RUN_ID:-}}"
+RUN_ID="${1:-}"
 if [[ -z "${RUN_ID}" ]]; then
   echo "Usage: $0 RUN_ID" >&2
   exit 2
 fi
 
-OUT_DIR="/app/experiments/logs/${RUN_ID}"
+LOG_ROOT="${EXPERIMENT_LOG_ROOT:-/app/experiments/logs}"
+if [[ -d "${LOG_ROOT}/four_studies/${RUN_ID}" ]]; then
+  OUT_DIR="${LOG_ROOT}/four_studies/${RUN_ID}"
+else
+  OUT_DIR="${LOG_ROOT}/${RUN_ID}"
+fi
 mkdir -p "${OUT_DIR}"
 
 echo "Recording ROS topics to ${OUT_DIR}/ros_topics.bag"

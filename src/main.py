@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
 import cv2
+import hashlib
+import importlib.metadata
 import json
+import math
 import os
 import sys
 import numpy as np
@@ -28,15 +31,19 @@ import actionlib
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from actionlib_msgs.msg import GoalStatus
 from geometry_msgs.msg import PointStamped
-from experiment_logger import ExperimentLogger
+from experiment_logger import ExperimentLogger, NullExperimentLogger
+from c1_range_integrity import C1RangeIntegrityGate, C1_VERSION
 from experiment_protocol import (
     AUTO_MIN_FRAME_RATE_HZ,
     AUTO_MIN_ODOMETRY_RATE_HZ,
     AUTO_MIN_VALID_ROI_RATIO,
+    E1_LIVE_SCENARIO_IDS,
+    effective_linear_speed_caps,
     get_configuration,
     get_scenario,
 )
-from experiment_ui import ExperimentPanel
+from research_protocol import SOURCE_VERSION_PATHS
+from research_ui import ResearchPanel
 
 # PyQt5 imports
 from PyQt5.QtWidgets import (
@@ -133,71 +140,63 @@ print("=" * 70)
 rospy.init_node('mir_follower')
 cmd_vel_pub = rospy.Publisher('/cmd_vel', Twist, queue_size=1)
 
-# Experimental runs are opt-in by configuration but logging is enabled by
-# default.  MIR_CONTROL_MODE=dry_run/pilot/log_only records commands without
-# publishing them to /cmd_vel.
-experiment_config = os.environ.get('EXPERIMENT_CONFIG', 'runtime_baseline')
+# Keep startup/device metadata in memory. A run directory is created only after
+# the operator starts a measurement, so opening the application does not leave
+# empty or unspecified experiment folders.
+experiment_log_root = FilePath(
+    os.environ.get('EXPERIMENT_LOG_ROOT', '/app/experiments/logs')
+) / 'four_studies'
 control_mode = os.environ.get('MIR_CONTROL_MODE', 'live').strip().lower()
 if control_mode not in {'live', 'dry_run', 'pilot', 'log_only'}:
     print(f"Unknown MIR_CONTROL_MODE={control_mode!r}; falling back to live")
     control_mode = 'live'
 
-# Trial telemetry stays off during startup and between experimental runs.
 experiment_capture_active = False
-experiment_logger = ExperimentLogger(
-    config_name=experiment_config,
-    scenario=os.environ.get('EXPERIMENT_SCENARIO', 'unspecified'),
-    control_mode=control_mode,
-    metadata={
-        'application': 'Robot MiR — Theo dõi người',
-        'robot_model': 'MiR100',
-        'camera_requested': {
-            'color': '640x480 BGR8',
-            'depth': '640x480 Z16',
-            'fps': CAMERA_FPS,
-            'alignment': 'depth aligned to color',
-            'mount_position': 'rear_edge_centerline',
-            'height_m': CAMERA_HEIGHT_M,
-            'pitch_down_deg': CAMERA_PITCH_DEG,
-            'rear_offset_m': 0.0,
-        },
-        'controller_parameters': {
-            **get_configuration('p_tapered').get('controller', {}),
-            'profile_id': 'p_tapered',
-            'distance_reference': 'RealSense optical center to target ROI point',
-            'desired_camera_distance_m': DESIRED_CAMERA_DISTANCE_M,
-            'robot_length_m': ROBOT_LENGTH_M,
-            'camera_height_m': CAMERA_HEIGHT_M,
-            'camera_pitch_down_deg': CAMERA_PITCH_DEG,
-            'distance_tolerance_m': DISTANCE_TOLERANCE,
-            'distance_tolerance_behavior': (
-                'publish_zero_linear_and_angular_velocity_inside_deadband'
-            ),
-            'minimum_distance_m': MIN_DISTANCE,
-            'distance_history_samples': DISTANCE_SMOOTHING,
-            'command_linear_clip_mps': MAX_SPEED,
-            'effective_linear_cap_mps': 0.35,
-            'command_angular_clip_rps': ANGULAR_SPEED,
-            'roi_valid_range_m': [0.3, 6.0],
-            'empty_roi_value_m': 0.0,
-            'zero_depth_history_policy': 'ignored_by_p_tapered_fail_safe',
-        },
-        'measurement_note': (
-            'distance_smoothed_m is the camera-to-target distance used by the '
-            'controller; front-edge gap is logged separately from deprojected '
-            'geometry. ground_truth_distance_m remains optional for independent annotation.'
-        ),
+research_motion_event_state = {}
+active_research_panel = None
+experiment_logger = NullExperimentLogger(metadata={
+    'application': 'Robot MiR — Theo dõi người',
+    'robot_model': 'MiR100',
+    'camera_requested': {
+        'color': '640x480 BGR8',
+        'depth': '640x480 Z16',
+        'fps': CAMERA_FPS,
+        'alignment': 'depth aligned to color',
+        'mount_position': 'rear_edge_centerline',
+        'height_m': CAMERA_HEIGHT_M,
+        'pitch_down_deg': CAMERA_PITCH_DEG,
+        'rear_offset_m': 0.0,
     },
-)
-experiment_logger.log_event(
-    'control_policy',
-    'Velocity command policy selected',
-    {'mode': control_mode, 'commands_published': control_mode == 'live'},
-)
-
+    'controller_parameters': {
+        **get_configuration('p_tapered').get('controller', {}),
+        'profile_id': 'p_tapered',
+        'distance_reference': 'RealSense optical center to target ROI point',
+        'desired_camera_distance_m': DESIRED_CAMERA_DISTANCE_M,
+        'robot_length_m': ROBOT_LENGTH_M,
+        'camera_height_m': CAMERA_HEIGHT_M,
+        'camera_pitch_down_deg': CAMERA_PITCH_DEG,
+        'distance_tolerance_m': DISTANCE_TOLERANCE,
+        'distance_tolerance_behavior': (
+            'publish_zero_linear_and_angular_velocity_inside_deadband'
+        ),
+        'minimum_distance_m': MIN_DISTANCE,
+        'distance_history_samples': DISTANCE_SMOOTHING,
+        'command_linear_clip_mps': MAX_SPEED,
+        'effective_linear_cap_mps': 0.35,
+        'command_angular_clip_rps': ANGULAR_SPEED,
+        'roi_valid_range_m': [0.3, 6.0],
+        'empty_roi_value_m': 0.0,
+        'zero_depth_history_policy': 'ignored_by_p_tapered_fail_safe',
+    },
+    'measurement_note': (
+        'distance_smoothed_m is the camera-to-target distance used by the '
+        'controller; front-edge gap is logged separately from deprojected '
+        'geometry. ground_truth_distance_m remains optional for independent annotation.'
+    ),
+})
 
 def start_scenario_logger(run_info):
-    """Switch from the preflight log to one isolated directory per scenario run."""
+    """Create the isolated log directory for one operator-started measurement."""
     global experiment_logger
 
     previous_logger = experiment_logger
@@ -216,18 +215,66 @@ def start_scenario_logger(run_info):
         ):
             if key in previous_logger.metadata:
                 inherited_metadata[key] = previous_logger.metadata[key]
-        previous_logger.close('preflight_replaced_by_scenario')
+        previous_logger.close('idle_logger_replaced')
 
     scenario = get_scenario(run_info['scenario_id'])
     config = get_configuration(run_info['config_id'])
+    configured_speed_cap = run_info.get('trial_speed_cap_mps')
+    effective_forward_cap, effective_reverse_cap = effective_linear_speed_caps(
+        config.get('controller', {}), configured_speed_cap
+    )
     variant = run_info.get('variant', 'unspecified')
     repeat_id = int(run_info.get('repeat_id', 1))
     timestamp = time.strftime('%Y%m%d_%H%M%S')
     run_id = f"{timestamp}_{config['id']}_{scenario['id']}_{variant}_r{repeat_id:02d}"
+    project_root = FilePath(__file__).resolve().parents[1]
+    source_hashes = {}
+    for relative_path in SOURCE_VERSION_PATHS:
+        file_path = project_root / relative_path
+        if file_path.is_file():
+            digest = hashlib.sha256()
+            with file_path.open('rb') as source_file:
+                for chunk in iter(lambda: source_file.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            source_hashes[relative_path] = digest.hexdigest()
+    weights_path = project_root / 'assets/models/yolo11s.pt'
+    weights_sha256 = ''
+    if weights_path.is_file():
+        digest = hashlib.sha256()
+        with weights_path.open('rb') as weights_file:
+            for chunk in iter(lambda: weights_file.read(1024 * 1024), b''):
+                digest.update(chunk)
+        weights_sha256 = digest.hexdigest()
+    try:
+        git_commit = subprocess.run(
+            ['git', '-C', str(project_root), 'rev-parse', 'HEAD'],
+            check=True, capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        git_commit = ''
     inherited_metadata.update({
+        'software_snapshot': {
+            'git_commit': git_commit,
+            'git_commit_available': bool(git_commit),
+            'source_sha256': source_hashes,
+            'yolo_weights_path': str(weights_path),
+            'yolo_weights_sha256': weights_sha256,
+        },
         'source': run_info.get('source', 'real'),
         'operator_id': run_info.get('operator_id', ''),
         'operator_notes': run_info.get('operator_notes', ''),
+        'environment_id': run_info.get('environment_id', ''),
+        'robot_instance_id': run_info.get('robot_instance_id', ''),
+        'fixed_lab_setup': run_info.get('fixed_lab_setup', {}),
+        'safety_check_source': run_info.get('safety_check_source', ''),
+        'speed_target_mps': run_info.get('speed_target_mps', ''),
+        'trial_speed_cap_mps': configured_speed_cap if configured_speed_cap is not None else '',
+        'speed_cap_applied_mps': configured_speed_cap if configured_speed_cap is not None else '',
+        'payload_kg': run_info.get('payload_kg', ''),
+        'payload_position': run_info.get('payload_position', ''),
+        'robot_firmware': run_info.get('robot_firmware', ''),
+        'floor_type': run_info.get('floor_type', ''),
+        'battery_soc_pct': run_info.get('battery_soc_pct', ''),
         'scenario_id': scenario['id'],
         'scenario_action': scenario.get('scenario_action', ''),
         'target_role': run_info.get('target_role', ''),
@@ -240,6 +287,27 @@ def start_scenario_logger(run_info):
         'block_id': run_info.get('block_id', ''),
         'collection_stage': run_info.get('collection_stage', ''),
         'data_partition': run_info.get('data_partition', 'unspecified'),
+        'research_study_id': run_info.get('research_study_id', ''),
+        'research_study_title': run_info.get('research_study_title', ''),
+        'research_phase': run_info.get('research_phase', ''),
+        'research_profile_id': run_info.get('research_profile_id', ''),
+        'research_profile_implemented': run_info.get('research_profile_implemented', ''),
+        'research_condition_id': run_info.get('research_condition_id', ''),
+        'odom_event_detection': {
+            'brake_start_speed_drop_mps': 0.02,
+            'brake_start_speed_drop_fraction': 0.05,
+            'robot_rest_linear_speed_mps': 0.02,
+            'robot_rest_angular_speed_rps': 0.02,
+            'robot_rest_stable_duration_s': 0.5,
+            'resume_motion_speed_mps': 0.03,
+            'status': 'initial thresholds; confirm against G0 noise and external video before G3',
+        },
+        'participant_code': run_info.get('participant_code', ''),
+        'consent_checked': bool(run_info.get('consent_checked', False)),
+        'sync_preflight_checked': bool(run_info.get('sync_preflight_checked', False)),
+        'reference_ready': bool(run_info.get('reference_ready', False)),
+        'safety_checked': bool(run_info.get('safety_checked', False)),
+        'preflight_checklist': run_info.get('preflight_checklist', []),
         'scenario_definition': scenario,
         'configuration_definition': config,
         'controller_profile_id': config.get('controller', {}).get('profile_id', config['id']),
@@ -252,24 +320,39 @@ def start_scenario_logger(run_info):
             'minimum_distance_m': MIN_DISTANCE,
             'distance_history_samples': DISTANCE_SMOOTHING,
             'command_linear_clip_mps': MAX_SPEED,
-            'effective_linear_cap_mps': config.get('controller', {}).get(
-                'max_forward_speed_mps', 0.35
-            ),
+            'effective_linear_cap_mps': effective_forward_cap,
+            'effective_reverse_cap_mps': effective_reverse_cap,
+            'trial_speed_cap_mps': configured_speed_cap,
             'command_angular_clip_rps': ANGULAR_SPEED,
         },
+        'c1_range_integrity': (
+            {
+                'version': C1_VERSION,
+                'max_relative_range_rate_mps': 0.75,
+                'depth_error_fraction': 0.04,
+                'minimum_jump_m': 0.08,
+                'maximum_frame_gap_s': 0.50,
+                'response': 'reject_sample_and_zero_command_for_frame',
+            }
+            if config.get('controller', {}).get('c1_range_integrity_gate')
+            else None
+        ),
         'crossing_command_capture': (
             'shadow_controller_command_only; protocol locks published robot velocity to zero'
             if scenario.get('motion_inhibited') else 'published controller command'
         ),
         'ground_truth_ready': bool(run_info.get('ground_truth_ready', False)),
-        'safety_checked': bool(run_info.get('safety_checked', False)),
+        'safety_check_source': run_info.get('safety_check_source', ''),
+        'live_pilot_completed': bool(run_info.get('live_pilot_completed', False)),
         'participant_height_m': run_info.get('participant_height_m', ''),
         'walking_speed_mps': run_info.get('walking_speed_mps', ''),
+        'crossing_speed_mps': run_info.get('crossing_speed_mps', ''),
         'walking_speed_value_type': run_info.get('walking_speed_value_type', 'planned_or_estimated'),
         'crossing_angle_deg': run_info.get('crossing_angle_deg', ''),
         'crossing_direction': run_info.get('crossing_direction', ''),
         'crowd_count': run_info.get('crowd_count', ''),
         'c1_capture_only': bool(run_info.get('c1_capture_only', False)),
+        'g0_rgbd_test_requested': bool(run_info.get('g0_rgbd_test_requested', False)),
         'rgbd_capture_required': bool(run_info.get('rgbd_capture_required', False)),
         'rgbd_capture_active_at_start': bool(run_info.get('rgbd_capture_active', False)),
         'rgbd_session_path': run_info.get('rgbd_session_path', ''),
@@ -278,12 +361,33 @@ def start_scenario_logger(run_info):
         'replay_status': run_info.get('replay_status', 'not_planned'),
         'replay_source_capture_id': run_info.get('replay_source_capture_id', ''),
         'replay_outputs_expected': run_info.get('replay_outputs_expected', 0),
+        'paired_profile_id': run_info.get('paired_profile_id', ''),
+        'pair_order': run_info.get('pair_order', ''),
+        'within_block_order': run_info.get('within_block_order', ''),
+        'profile_order': run_info.get('profile_order', []),
+        'requires_independent_reference': bool(run_info.get('requires_independent_reference', False)),
+        'continuous_independent_reference_required': bool(
+            run_info.get('continuous_independent_reference_required', False)
+        ),
+        'independent_reference_channels': run_info.get(
+            'independent_reference_channels', []
+        ),
+        'held_out_45_complete': bool(run_info.get('held_out_45_complete', False)),
         'c1_freeze_confirmed': bool(run_info.get('c1_freeze_confirmed', False)),
         'c1_freeze_id': run_info.get('c1_freeze_id', ''),
         'ground_truth_source_planned': run_info.get('ground_truth_source', ''),
         'ground_truth_definition_planned': run_info.get('ground_truth_definition', ''),
         'rgbd_segment_start_unix': time.time(),
         'auto_sequence': bool(run_info.get('auto_sequence', False)),
+        'research_session_managed': bool(run_info.get('research_session_managed', False)),
+        'research_session_id': run_info.get('research_session_id', ''),
+        'research_campaign': run_info.get('research_campaign', ''),
+        'research_task_id': run_info.get('research_task_id', ''),
+        'research_task_index': run_info.get('research_task_index', ''),
+        'research_task_count': run_info.get('research_task_count', ''),
+        'research_task_retry_of': run_info.get('research_task_retry_of', ''),
+        'research_task_spec': run_info.get('research_task_spec', {}),
+        'research_session_snapshot_sha256': run_info.get('research_session_snapshot_sha256', ''),
         'auto_task_id': run_info.get('auto_task_id', ''),
         'auto_attempt': run_info.get('auto_attempt', 0),
         'auto_duration_s': run_info.get('auto_duration_s', ''),
@@ -294,13 +398,19 @@ def start_scenario_logger(run_info):
             'Independent continuous camera-to-person ground truth must be annotated/synchronized separately.'
         ),
     })
-    experiment_logger = ExperimentLogger(
+    run_logger = ExperimentLogger(
+        root=str(experiment_log_root),
         run_id=run_id,
         config_name=config['id'],
         scenario=f"{scenario['id']}_{variant}",
         control_mode=control_mode,
         metadata=inherited_metadata,
     )
+    if not run_logger.enabled:
+        run_logger.close('logging_start_failed')
+        experiment_logger = NullExperimentLogger(metadata=inherited_metadata)
+        return run_logger
+    experiment_logger = run_logger
     experiment_logger.log_event(
         'scenario_start',
         'Automated protocol started' if run_info.get('auto_sequence') else 'Operator started a protocol run',
@@ -318,14 +428,23 @@ def start_scenario_logger(run_info):
 
 def odometry_callback(message):
     """Persist the raw /odom stream and retain its latest sample for frame logs."""
+    if active_research_panel is not None:
+        linear = message.twist.twist.linear
+        angular = message.twist.twist.angular
+        active_research_panel.g1_odometry_sample.emit(
+            float(linear.x), float(linear.y), float(angular.z)
+        )
     if not experiment_capture_active:
         return
     try:
+        host_receive_monotonic_ns = time.monotonic_ns()
         orientation = message.pose.pose.orientation
         yaw = euler_from_quaternion((orientation.x, orientation.y, orientation.z, orientation.w))[2]
         stamp_s = message.header.stamp.to_sec() if message.header.stamp else rospy.get_time()
         linear = message.twist.twist.linear
         angular = message.twist.twist.angular
+        speed_mps = math.hypot(float(linear.x), float(linear.y))
+        angular_speed_rps = abs(float(angular.z))
         experiment_logger.log_odom(
             ros_time_s=rospy.get_time(),
             odom_stamp_s=stamp_s,
@@ -337,7 +456,73 @@ def odometry_callback(message):
             linear_y_mps=linear.y,
             linear_z_mps=linear.z,
             angular_z_rps=angular.z,
+            host_receive_monotonic_ns=host_receive_monotonic_ns,
         )
+        state = research_motion_event_state
+        if state and state.get('run_id') == experiment_logger.run_id:
+            stop_ns = state.get('stop_command_ns')
+            pre_stop_speed = state.get('pre_stop_speed_mps') or 0.0
+            if stop_ns:
+                if pre_stop_speed > 0.05:
+                    drop_threshold = max(0.02, pre_stop_speed * 0.05)
+                    if (
+                        not state.get('brake_start_logged')
+                        and speed_mps <= pre_stop_speed - drop_threshold
+                    ):
+                        experiment_logger.log_event(
+                            'brake_start',
+                            'Odometry speed crossed the predeclared deceleration threshold after stop command',
+                            {
+                                'source': 'odom_threshold',
+                                'speed_mps': speed_mps,
+                                'pre_stop_speed_mps': pre_stop_speed,
+                                'drop_threshold_mps': drop_threshold,
+                            },
+                            ros_time_s=rospy.get_time(),
+                            host_monotonic_ns=host_receive_monotonic_ns,
+                        )
+                        state['brake_start_logged'] = True
+                if speed_mps <= 0.02 and angular_speed_rps <= 0.02:
+                    if state.get('rest_since_ns') is None:
+                        state['rest_since_ns'] = host_receive_monotonic_ns
+                    elif (
+                        not state.get('robot_rest_logged')
+                        and host_receive_monotonic_ns - state['rest_since_ns'] >= 500_000_000
+                    ):
+                        experiment_logger.log_event(
+                            'robot_rest',
+                            'Odometry stayed below the rest threshold for 0.5 s',
+                            {
+                                'source': 'odom_threshold',
+                                'linear_speed_threshold_mps': 0.02,
+                                'angular_speed_threshold_rps': 0.02,
+                                'stable_duration_s': 0.5,
+                            },
+                            ros_time_s=rospy.get_time(),
+                            host_monotonic_ns=host_receive_monotonic_ns,
+                        )
+                        state['robot_rest_logged'] = True
+                        if active_research_panel is not None:
+                            active_research_panel.automatic_odom_event.emit('robot_rest')
+                else:
+                    state['rest_since_ns'] = None
+            resume_ns = state.get('resume_command_ns')
+            if resume_ns and not state.get('resume_motion_logged') and speed_mps > 0.03:
+                experiment_logger.log_event(
+                    'resume_motion',
+                    'Odometry first exceeded the motion threshold after resume command',
+                    {
+                        'source': 'odom_threshold',
+                        'speed_mps': speed_mps,
+                        'motion_threshold_mps': 0.03,
+                        'resume_command_monotonic_ns': resume_ns,
+                    },
+                    ros_time_s=rospy.get_time(),
+                    host_monotonic_ns=host_receive_monotonic_ns,
+                )
+                state['resume_motion_logged'] = True
+            state['last_speed_mps'] = speed_mps
+            state['last_angular_speed_rps'] = angular_speed_rps
     except Exception as exc:
         experiment_logger.log_event('odometry_error', str(exc))
 
@@ -353,7 +538,28 @@ runtime_metadata = {
     'cuda_available': bool(torch.cuda.is_available()),
     'torch_version': torch.__version__,
     'cuda_version': torch.version.cuda,
+    'python_version': sys.version.split()[0],
+    'ros_distro': os.environ.get('ROS_DISTRO', ''),
+    'docker_image_tag': os.environ.get('MIR_FOLLOWER_IMAGE_TAG', ''),
+    'ubuntu_release': {},
+    'package_versions': {},
 }
+try:
+    with open('/etc/os-release', encoding='utf-8') as release_file:
+        for line in release_file:
+            key, separator, value = line.strip().partition('=')
+            if separator and key in {'NAME', 'VERSION_ID', 'PRETTY_NAME'}:
+                runtime_metadata['ubuntu_release'][key.lower()] = value.strip('"')
+except OSError:
+    pass
+for package_name in (
+    'ultralytics', 'mediapipe', 'insightface', 'onnxruntime-gpu',
+    'pyrealsense2', 'opencv-python', 'numpy',
+):
+    try:
+        runtime_metadata['package_versions'][package_name] = importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        runtime_metadata['package_versions'][package_name] = 'not-installed'
 if torch.cuda.is_available():
     runtime_metadata['gpu_name'] = torch.cuda.get_device_name(0)
     runtime_metadata['gpu_total_memory_bytes'] = torch.cuda.get_device_properties(0).total_memory
@@ -378,51 +584,25 @@ rgbd_recording_enabled = os.environ.get('EXPERIMENT_RECORD_RGBD', '0').strip().l
     '1', 'true', 'yes', 'on'
 }
 rgbd_recording_path = ''
-if rgbd_recording_enabled:
-    try:
-        sessions_dir = FilePath(os.environ.get('EXPERIMENT_LOG_ROOT', '/app/experiments/logs')) / '_sessions'
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        rgbd_recording_path = str(
-            sessions_dir / f"realsense_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.bag"
-        )
-        config.enable_record_to_file(rgbd_recording_path)
-    except Exception as exc:
-        rgbd_recording_path = ''
-        experiment_logger.log_event('rgbd_recording_setup_error', repr(exc))
+rgbd_recorder = None
 try:
     profile = pipeline.start(config)
 except Exception as exc:
-    if rgbd_recording_path:
-        experiment_logger.log_event('rgbd_recording_start_error', repr(exc))
-        try:
-            pipeline.stop()
-        except Exception:
-            pass
-        pipeline = rs.pipeline()
-        config = rs.config()
-        config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, CAMERA_FPS)
-        config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, CAMERA_FPS)
-        rgbd_recording_path = ''
-        try:
-            profile = pipeline.start(config)
-        except Exception as fallback_exc:
-            experiment_logger.log_event('camera_start_error', repr(fallback_exc))
-            experiment_logger.close('camera_start_error')
-            raise
-    else:
-        experiment_logger.log_event('camera_start_error', repr(exc))
-        experiment_logger.close('camera_start_error')
-        raise
+    experiment_logger.log_event('camera_start_error', repr(exc))
+    experiment_logger.close('camera_start_error')
+    raise
 color_sensor = profile.get_device().first_color_sensor()
 color_sensor.set_option(rs.option.enable_auto_exposure, 1)  # Bật auto-exposure
 color_sensor.set_option(rs.option.enable_auto_white_balance, 1)  # Bật auto-white balance
 align = rs.align(rs.stream.color)  # Align depth and color streams
-os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '1' if rgbd_recording_path else '0'
-os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = rgbd_recording_path
+os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
+os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
 experiment_logger.update_metadata(rgbd_recording={
-    'enabled': bool(rgbd_recording_path),
-    'path': rgbd_recording_path,
-    'scope': 'shared application session; scenario start/end timestamps are in each run metadata',
+    'requested': rgbd_recording_enabled,
+    'enabled': False,
+    'active': False,
+    'path': '',
+    'scope': 'one rosbag file per measurement run; no RGB-D recording while waiting',
 })
 try:
     camera_device = profile.get_device()
@@ -744,6 +924,7 @@ class MapCanvas(FigureCanvas):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self._closing = False
         self.setWindowTitle("MiR100 — Theo dõi người và điều hướng")
         self.setGeometry(100, 100, 1200, 800)
 
@@ -758,9 +939,11 @@ class MainWindow(QMainWindow):
         self.parking_orientation = None
         self.is_registering_face = False  # Biến mới để theo dõi trạng thái đăng ký khuôn mặt
         self.is_idle = True  # Biến mới để theo dõi trạng thái chờ đăng ký khuôn mặt
+        self._three_finger_stop_latched = False
         self.experiment_frame_idx = 0
         self.command_generated_this_frame = False
         self.experiment_run_active = False
+        self.research_resume_command_pending = False
         self.current_experiment_run_id = None
         self.current_experiment_scenario_id = None
         self.experiment_motion_inhibited = True
@@ -769,11 +952,25 @@ class MainWindow(QMainWindow):
         self.active_controller_config_id = 'p_tapered'
         self.target_loss_latched = False
         self.target_reacquisition_stable_frames = 0
+        self._controller_target_was_present = False
+        self._controller_last_target_id = ''
         self.controller_distance_sample_valid = False
+        self.controller_sample_accepted = False
+        self.controller_input_distance_m = None
+        self.controller_input_state = 'not_evaluated'
+        self.controller_zero_fallback_used = False
+        self.c1_gate = C1RangeIntegrityGate()
+        self.c1_decision = {
+            'accepted': False,
+            'state': 'disabled',
+            'delta_m': None,
+            'allowed_delta_m': None,
+        }
         self.controller_linear_target_mps = 0.0
         self.controller_linear_limited_mps = 0.0
         self.controller_angular_target_rps = 0.0
         self.controller_last_update_monotonic = None
+        self.current_trial_speed_cap_mps = None
 
         # Rotation variables
         self.rotation_mode = False
@@ -915,22 +1112,24 @@ class MainWindow(QMainWindow):
         self.parking_btn.clicked.connect(self.start_parking_mode)
         self.right_layout.addWidget(self.parking_btn)
 
-        # Operator-facing E1 experiment collection panel
-        self.experiment_panel = ExperimentPanel(control_mode, self)
+        # Guided collection panel for the four studies in the current plan.
+        global active_research_panel
+        self.experiment_panel = ResearchPanel(control_mode, self)
+        active_research_panel = self.experiment_panel
         self.experiment_panel.run_start_requested.connect(self.start_experiment_run)
         self.experiment_panel.run_stop_requested.connect(self.stop_experiment_run)
         self.experiment_panel.event_requested.connect(self.mark_experiment_event)
         self.experiment_panel.ground_truth_requested.connect(self.log_ground_truth_sample)
+        self.experiment_panel.study_measurement_requested.connect(
+            self.log_study_measurement_sample
+        )
         self.experiment_panel.motion_inhibit_requested.connect(
             self.set_experiment_motion_inhibited
-        )
-        self.experiment_panel.reposition_control_requested.connect(
-            self.set_reposition_control_active
         )
         self.experiment_scroll = QScrollArea()
         self.experiment_scroll.setWidgetResizable(True)
         self.experiment_scroll.setWidget(self.experiment_panel)
-        self.right_tabs.addTab(self.experiment_scroll, "HƯỚNG DẪN ĐO — E1")
+        self.right_tabs.addTab(self.experiment_scroll, "HƯỚNG DẪN ĐO — NGHIÊN CỨU A–D")
         self.right_tabs.setCurrentWidget(self.experiment_scroll)
 
         # Set up timers
@@ -958,21 +1157,270 @@ class MainWindow(QMainWindow):
         self.ros_thread = threading.Thread(target=rospy.spin, daemon=True)
         self.ros_thread.start()
 
+    def _start_rgbd_recording(self, run_info):
+        """Create a RealSense rosbag only after a measurement run is authorized to start."""
+        global rgbd_recorder, rgbd_recording_path
+        capture_required = bool(
+            run_info.get('rgbd_capture_required')
+            or run_info.get('requires_rgbd_recording')
+        )
+        if not capture_required:
+            os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
+            os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
+            run_info['rgbd_capture_active'] = False
+            run_info['rgbd_session_path'] = ''
+            return True
+        if not rgbd_recording_enabled:
+            os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
+            os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
+            run_info['rgbd_capture_active'] = False
+            run_info['rgbd_session_path'] = ''
+            return not bool(run_info.get('rgbd_capture_required', False))
+        try:
+            if rgbd_recorder is None:
+                sessions_dir = FilePath(
+                    os.environ.get('EXPERIMENT_LOG_ROOT', '/app/experiments/logs')
+                ) / 'four_studies' / '_sessions'
+                sessions_dir.mkdir(parents=True, exist_ok=True)
+                run_name = experiment_logger.run_id or time.strftime('%Y%m%d_%H%M%S')
+                rgbd_recording_path = str(
+                    sessions_dir / f"realsense_{run_name}.bag"
+                )
+                rgbd_recorder = rs.recorder(rgbd_recording_path, profile.get_device())
+            os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '1'
+            os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = rgbd_recording_path
+            run_info['rgbd_capture_active'] = True
+            run_info['rgbd_session_path'] = rgbd_recording_path
+            run_info['rgbd_segment_start_unix'] = time.time()
+            experiment_logger.update_metadata(rgbd_recording={
+                'requested': True,
+                'enabled': True,
+                'active': True,
+                'path': rgbd_recording_path,
+                'scope': 'one rosbag file per measurement run; no RGB-D recording while waiting',
+            })
+            return True
+        except Exception as exc:
+            os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
+            os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
+            run_info['rgbd_capture_active'] = False
+            if rgbd_recorder is not None:
+                try:
+                    rgbd_recorder.pause()
+                except Exception as pause_exc:
+                    rospy.logerr('Could not close failed RealSense recording: %s', pause_exc)
+                finally:
+                    rgbd_recorder = None
+            rospy.logerr('Could not start RealSense recording: %s', exc)
+            return False
+
+    def _pause_rgbd_recording(self):
+        """Finish the active run's rosbag without interrupting the live camera preview."""
+        global rgbd_recorder
+        if rgbd_recorder is None or os.environ.get('EXPERIMENT_RECORD_RGBD_ACTIVE') != '1':
+            return
+        bag_size_bytes = 0
+        try:
+            rgbd_recorder.pause()
+            if rgbd_recording_path and os.path.isfile(rgbd_recording_path):
+                bag_size_bytes = os.path.getsize(rgbd_recording_path)
+            experiment_logger.log_event(
+                'rgbd_recording_paused',
+                'RealSense recording ended with the measurement run',
+                {
+                    'path': rgbd_recording_path,
+                    'file_size_bytes': bag_size_bytes,
+                    'ros_time_s': rospy.get_time(),
+                },
+            )
+        except Exception as exc:
+            rospy.logerr('Could not pause RealSense recording: %s', exc)
+        finally:
+            os.environ['EXPERIMENT_RECORD_RGBD_ACTIVE'] = '0'
+            os.environ['EXPERIMENT_RECORD_RGBD_PATH'] = ''
+            experiment_logger.update_metadata(rgbd_recording={
+                'requested': rgbd_recording_enabled,
+                'enabled': bool(rgbd_recording_path),
+                'active': False,
+                'path': rgbd_recording_path,
+                'file_size_bytes': bag_size_bytes,
+                'scope': 'one rosbag file per measurement run; no RGB-D recording while waiting',
+            })
+            rgbd_recorder = None
+
+    def _probe_rgbd_bag(self, bag_path):
+        """Reopen a completed RealSense bag and decode a few frames."""
+        result = {'reopened_ok': False, 'readback_frames_tested': 0, 'readback_error': ''}
+        playback = None
+        try:
+            if not bag_path or not os.path.isfile(bag_path) or os.path.getsize(bag_path) <= 0:
+                raise RuntimeError('bag không tồn tại hoặc rỗng')
+            playback = rs.pipeline()
+            playback_config = rs.config()
+            playback_config.enable_device_from_file(str(bag_path), repeat_playback=False)
+            playback_profile = playback.start(playback_config)
+            try:
+                playback_profile.get_device().as_playback().set_real_time(False)
+            except Exception:
+                pass
+            for _ in range(5):
+                try:
+                    frame_set = playback.wait_for_frames(timeout_ms=5000)
+                except Exception:
+                    if result['readback_frames_tested']:
+                        break
+                    raise
+                if frame_set.get_color_frame() and frame_set.get_depth_frame():
+                    result['readback_frames_tested'] += 1
+            result['reopened_ok'] = result['readback_frames_tested'] > 0
+            if not result['reopened_ok']:
+                result['readback_error'] = 'bag mở được nhưng không giải mã được cặp RGB-D'
+        except Exception as exc:
+            result['readback_error'] = str(exc)
+        finally:
+            if playback is not None:
+                try:
+                    playback.stop()
+                except Exception:
+                    pass
+        return result
+
     def start_experiment_run(self, run_info):
-        """Create an isolated log folder and reset only experiment bookkeeping."""
+        """Create an isolated log folder and start only this run's RGB-D segment."""
         global experiment_capture_active
+        global research_motion_event_state
         global distance_history, front_gap_history
         global last_command_linear_x, last_command_angular_z, last_command_published
+        global gesture_command
         if self.experiment_run_active:
             return
+        live_config = get_configuration(run_info.get('config_id', ''))
+        if live_config.get('live_trial_only') and (
+            run_info.get('collection_stage') != 'live_robot_e1'
+            or run_info.get('scenario_id') not in E1_LIVE_SCENARIO_IDS
+            or run_info.get('control_mode') != 'live'
+            or control_mode != 'live'
+            or not run_info.get('c1_freeze_confirmed')
+            or run_info.get('c1_freeze_id') != C1_VERSION
+            or not run_info.get('held_out_45_complete')
+            or self.is_moving_to_goal
+            or self.is_rotating
+        ):
+            self.experiment_motion_inhibited = True
+            self.send_velocity_command(0, 0, source='live_e1_prerequisite_block')
+            self.experiment_panel.fail_current_run_start(
+                'E1 live chưa sẵn sàng: cần chế độ live, C1 đã khóa, đủ 45 replay và robot không đang chạy tác vụ khác.'
+            )
+            return
         logger = start_scenario_logger(run_info)
+        if not logger.enabled:
+            self.experiment_panel.fail_current_run_start(
+                'Không tạo được thư mục log. Kiểm tra quyền ghi, dung lượng ổ và EXPERIMENT_LOGGING=1.'
+            )
+            return
+        if not self._start_rgbd_recording(run_info):
+            logger.close('rgbd_start_failed')
+            QMessageBox.critical(
+                self,
+                'Không thể bắt đầu ghi RGB-D',
+                'RealSense không mở được rosbag cho lượt này. Robot vẫn bị khóa; '
+                'lượt đo chưa được ghi. Hãy kiểm tra dung lượng/thiết bị rồi khởi động lại phiên.',
+            )
+            self.experiment_panel.fail_current_run_start(
+                'Không mở được rosbag RGB-D; lượt này chưa bắt đầu.',
+                run_dir=logger.run_dir,
+            )
+            return
+        try:
+            depth_profile = profile.get_stream(rs.stream.depth).as_video_stream_profile()
+            color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+            depth_intrinsics = depth_profile.get_intrinsics()
+            color_intrinsics = color_profile.get_intrinsics()
+
+            def intrinsics_dict(intrinsics):
+                return {
+                    'width': intrinsics.width,
+                    'height': intrinsics.height,
+                    'fx': intrinsics.fx,
+                    'fy': intrinsics.fy,
+                    'ppx': intrinsics.ppx,
+                    'ppy': intrinsics.ppy,
+                    'model': str(intrinsics.model),
+                    'coeffs': list(intrinsics.coeffs),
+                }
+
+            logger.update_metadata(
+                camera_streams={
+                    'depth': {
+                        'width': depth_profile.width(),
+                        'height': depth_profile.height(),
+                        'fps': depth_profile.fps(),
+                    },
+                    'color': {
+                        'width': color_profile.width(),
+                        'height': color_profile.height(),
+                        'fps': color_profile.fps(),
+                    },
+                    'aligned_to': 'color',
+                },
+                camera_intrinsics={
+                    'depth': intrinsics_dict(depth_intrinsics),
+                    'color': intrinsics_dict(color_intrinsics),
+                },
+            )
+        except Exception as exc:
+            logger.update_metadata(camera_intrinsics={'available': False, 'error': str(exc)})
+        if run_info.get('rgbd_capture_active'):
+            logger.update_metadata(
+                rgbd_capture_active_at_start=True,
+                rgbd_session_path=rgbd_recording_path,
+            )
+            logger.update_metadata(rgbd_recording={
+                'requested': True,
+                'enabled': True,
+                'active': True,
+                'path': rgbd_recording_path,
+                'scope': 'one rosbag file per measurement run; no RGB-D recording while waiting',
+            })
+            logger.log_event(
+                'rgbd_recording_started',
+                'RealSense RGB-D recording started for this measurement run',
+                {'path': rgbd_recording_path, 'ros_time_s': rospy.get_time()},
+            )
         self.active_controller_config_id = run_info.get('config_id', 'p_tapered')
+        self.current_trial_speed_cap_mps = (
+            float(run_info['trial_speed_cap_mps'])
+            if run_info.get('trial_speed_cap_mps') not in (None, '') else None
+        )
+        if run_info.get('collection_stage') == 'live_robot_e1':
+            # Enter follow mode only after the distance gate and countdown.
+            self.is_idle = False
+            gesture_command = 'follow'
+        elif run_info.get('auto_brake_follow'):
+            self.is_idle = False
+            gesture_command = 'follow'
         self.experiment_run_active = True
         experiment_capture_active = True
         self.current_experiment_run_id = logger.run_id
         self.current_experiment_scenario_id = run_info.get('scenario_id')
+        research_motion_event_state = {
+            'run_id': logger.run_id,
+            'last_speed_mps': None,
+            'last_angular_speed_rps': None,
+            'stop_command_ns': None,
+            'pre_stop_speed_mps': None,
+            'brake_start_logged': False,
+            'rest_since_ns': None,
+            'robot_rest_logged': False,
+            'resume_command_ns': None,
+            'resume_motion_logged': False,
+        }
+        if self.experiment_motion_inhibited:
+            self.send_velocity_command(0, 0, source='research_run_start_lock')
+            self._suppress_occlusion_navigation_goal('research_run_start_lock')
         self.experiment_frame_idx = 0
         self.command_generated_this_frame = False
+        self.research_resume_command_pending = False
         distance_history.clear()
         front_gap_history.clear()
         last_command_linear_x = 0.0
@@ -982,8 +1430,22 @@ class MainWindow(QMainWindow):
         self.controller_linear_limited_mps = 0.0
         self.controller_angular_target_rps = 0.0
         self.controller_last_update_monotonic = None
+        self.c1_gate.reset()
+        self.controller_sample_accepted = False
+        self.c1_decision = {
+            'accepted': False,
+            'state': 'disabled',
+            'delta_m': None,
+            'allowed_delta_m': None,
+        }
         self.target_reacquisition_stable_frames = 0
+        self.target_loss_latched = False
+        self._controller_target_was_present = False
+        self._controller_last_target_id = ''
         self.experiment_panel.set_run_directory(str(logger.run_dir))
+        self.experiment_panel.schedule_status_label.setText(
+            f"Đang ghi log cho lượt {run_info.get('auto_task_id', logger.run_id)}"
+        )
         self.experiment_panel.status_label.setText(
             f"Đang ghi kịch bản {run_info['scenario_id']} — {logger.run_id}"
         )
@@ -992,9 +1454,28 @@ class MainWindow(QMainWindow):
         self.experiment_motion_inhibited = bool(inhibited)
         if not self.experiment_motion_inhibited:
             self.motion_block_event_active = False
+        if self.experiment_run_active:
+            experiment_logger.update_metadata(
+                motion_inhibited_by_protocol=self.experiment_motion_inhibited
+            )
+            experiment_logger.log_event(
+                'motion_gate_state',
+                'Cập nhật khóa chuyển động của lượt nghiên cứu',
+                {
+                    'motion_inhibited': self.experiment_motion_inhibited,
+                    'study_id': experiment_logger.metadata.get('research_study_id', ''),
+                    'profile_id': experiment_logger.metadata.get('research_profile_id', ''),
+                },
+                ros_time_s=rospy.get_time(),
+            )
         if self.experiment_motion_inhibited:
             self.send_velocity_command(0, 0)
             self._suppress_occlusion_navigation_goal("motion_lock_enabled")
+
+    def _live_e1_run_active(self):
+        if not self.experiment_run_active:
+            return False
+        return bool(get_configuration(self.active_controller_config_id).get('live_trial_only'))
 
     def _occlusion_motion_lock_active(self):
         panel = getattr(self, 'experiment_panel', None)
@@ -1005,7 +1486,11 @@ class MainWindow(QMainWindow):
         )
         return bool(
             self.experiment_motion_inhibited
-            and get_scenario(scenario_id).get('motion_inhibited', False)
+            and (
+                get_scenario(scenario_id).get('motion_inhibited', False)
+                or get_scenario(scenario_id).get('start_motion_locked', False)
+                or get_scenario(scenario_id).get('live_motion', False)
+            )
         )
 
     def _suppress_occlusion_navigation_goal(self, reason):
@@ -1039,6 +1524,10 @@ class MainWindow(QMainWindow):
                     'waiting_for_stable_distance', 'transition'
                 }
             )
+            live_e1_between_runs = bool(
+                panel.collection_stage == 'live_robot_e1'
+                and panel.auto_state == 'waiting_for_stable_distance'
+            )
             if (
                 control_mode != 'live'
                 or self.experiment_run_active
@@ -1046,6 +1535,7 @@ class MainWindow(QMainWindow):
                 or (
                     current_task.get('scenario_id') != 'E1_robot_approach'
                     and not c1_between_runs
+                    and not live_e1_between_runs
                 )
             ):
                 return
@@ -1060,9 +1550,26 @@ class MainWindow(QMainWindow):
     def mark_experiment_event(self, event_name, run_info):
         if not self.experiment_run_active:
             return
+        event_monotonic_ns = time.monotonic_ns()
+        if event_name == 'stop_command':
+            research_motion_event_state.update({
+                'stop_command_ns': event_monotonic_ns,
+                'pre_stop_speed_mps': research_motion_event_state.get('last_speed_mps') or 0.0,
+                'brake_start_logged': False,
+                'rest_since_ns': None,
+                'robot_rest_logged': False,
+                'resume_command_ns': None,
+                'resume_motion_logged': False,
+            })
         experiment_logger.log_event(
             event_name,
-            'Automatic protocol phase marker' if run_info.get('auto_sequence') else 'Operator marked protocol event',
+            (
+                'Event automatically detected from camera and gesture telemetry'
+                if run_info.get('auto_event')
+                else 'Automatic protocol phase marker'
+                if run_info.get('auto_sequence')
+                else 'Operator marked protocol event'
+            ),
             {
                 'scenario_id': run_info.get('scenario_id', ''),
                 'variant': run_info.get('variant', ''),
@@ -1079,9 +1586,74 @@ class MainWindow(QMainWindow):
                 'auto_goal_final_distance_m': run_info.get('auto_goal_final_distance_m'),
                 'auto_start_gate': run_info.get('auto_start_gate', {}),
                 'auto_skip_scenario': bool(run_info.get('auto_skip_scenario', False)),
+                'research_study_id': run_info.get('research_study_id', ''),
+                'research_phase': run_info.get('research_phase', ''),
+                'research_profile_id': run_info.get('research_profile_id', ''),
+                'research_condition_id': run_info.get('research_condition_id', ''),
+                'event_capture_source': run_info.get('event_capture_source', ''),
+                'guided_protocol_id': run_info.get('guided_protocol_id', ''),
+                'detected_frame_count': run_info.get('detected_frame_count', ''),
+                'distance_index': run_info.get('distance_index', ''),
+                'distance_bin_center_m': run_info.get('distance_bin_center_m', ''),
+                'camera_distance_estimate_m': run_info.get('camera_distance_estimate_m', ''),
+                'distance_bin_tolerance_m': run_info.get('distance_bin_tolerance_m', ''),
+                'stable_frames': run_info.get('stable_frames', ''),
+                'placement_index': run_info.get('placement_index', ''),
+                'scheduled_pitch_deg': run_info.get('scheduled_pitch_deg', ''),
+                'pose_readback_available': run_info.get('pose_readback_available', ''),
+                'reference_mode': run_info.get('reference_mode', ''),
+                'pre_stop_speed_mps': run_info.get('pre_stop_speed_mps', ''),
+                'observed_speed_mps': run_info.get('observed_speed_mps', ''),
+                'brake_start_drop_threshold_mps': run_info.get('brake_start_drop_threshold_mps', ''),
                 'ros_time_s': rospy.get_time(),
             },
+            ros_time_s=rospy.get_time(),
+            host_monotonic_ns=event_monotonic_ns,
         )
+        if event_name == 'stop_command':
+            self.send_velocity_command(0, 0, source='research_marked_stop')
+
+    def log_study_measurement_sample(self, values):
+        if not self.experiment_run_active:
+            return
+        measurement = {
+            'ros_time_s': rospy.get_time(),
+            'study_id': values.get('research_study_id', ''),
+            'study_phase': values.get('research_phase', ''),
+            'condition_id': values.get('research_condition_id', ''),
+            'block_id': values.get('block_id', ''),
+            'replicate_id': values.get('repeat_id', ''),
+            'measurement_type': values.get('measurement_type', ''),
+            'distance_index': values.get('distance_index', ''),
+            'placement_index': values.get('placement_index', ''),
+            'partition': values.get('partition', ''),
+            'g_ref_m': values.get('g_ref_m', ''),
+            'planned_distance_m': values.get('planned_distance_m', ''),
+            'pitch_deg': values.get('pitch_deg', ''),
+            'camera_height_m': values.get('camera_height_m', ''),
+            'front_offset_m': values.get('front_offset_m', ''),
+            'pixel_x': values.get('pixel_x', ''),
+            'pixel_y': values.get('pixel_y', ''),
+            'camera_y_m': values.get('camera_y_m', ''),
+            'camera_z_m': values.get('camera_z_m', ''),
+            'target_height_m': values.get('target_height_m', ''),
+            'method': values.get('method', ''),
+            'quality': values.get('quality', ''),
+            'uncertainty_m': values.get('uncertainty_m', ''),
+            'note': values.get('note', ''),
+        }
+        experiment_logger.log_study_measurement(measurement)
+        if values.get('measurement_type') == 'geometry_point' and values.get('g_ref_m', 0) > 0:
+            experiment_logger.log_gap_reference(
+                values['g_ref_m'],
+                ros_time_s=rospy.get_time(),
+                datum='MiR front-edge datum to marked planar target point',
+                method=values.get('method', ''),
+                quality=values.get('quality', 'operator_recorded'),
+                uncertainty_m=values.get('uncertainty_m', ''),
+                observer_id=values.get('operator_id', ''),
+                note=values.get('note', ''),
+            )
 
     def log_ground_truth_sample(self, separation_m, run_info):
         """Store a manually measured range with the current ROS/frame timestamp."""
@@ -1100,15 +1672,35 @@ class MainWindow(QMainWindow):
             source=source,
             note=note,
         )
+        experiment_logger.log_gap_reference(
+            separation_m,
+            ros_time_s=ros_time_s,
+            frame_idx=frame_idx,
+            datum=reference_definition,
+            method=source,
+            quality='valid',
+            uncertainty_m=run_info.get('reference_uncertainty_m', ''),
+            observer_id=run_info.get('operator_id', ''),
+            note=note,
+        )
 
     def stop_experiment_run(self, run_info):
-        global experiment_capture_active
+        global experiment_capture_active, gesture_command
         if not self.experiment_run_active:
             return
         # Stop the robot before closing the CSV/event handles.
         self.send_velocity_command(0, 0)
+        if run_info.get('collection_stage') == 'live_robot_e1':
+            gesture_command = 'stop'
+        experiment_logger.update_metadata(
+            g1_auto_start=bool(run_info.get('g1_auto_start', False)),
+            run_timing_policy=run_info.get('run_timing_policy', {}),
+            auto_stop_reason=run_info.get('auto_stop_reason', ''),
+            auto_timeout=bool(run_info.get('auto_timeout', False)),
+            auto_timeout_reason=run_info.get('auto_timeout_reason', ''),
+        )
         quality = None
-        if run_info.get('auto_sequence'):
+        if run_info.get('auto_sequence') and not run_info.get('research_session_managed'):
             snapshot = experiment_logger.progress_snapshot()
             expected_s = max(1.0, float(run_info.get('auto_duration_s', 1.0) or 1.0))
             scenario = get_scenario(run_info.get('scenario_id', ''))
@@ -1116,12 +1708,10 @@ class MainWindow(QMainWindow):
             target_ratio = snapshot['target_frames'] / max(snapshot['frames'], 1)
             valid_roi_ratio = snapshot['valid_roi_frames'] / max(snapshot['target_frames'], 1)
             reasons = []
+            outcome_warnings = []
+            live_trial = run_info.get('collection_stage') == 'live_robot_e1'
             if scenario.get('requires_rgbd_recording') and not run_info.get('rgbd_capture_active'):
                 reasons.append('thiếu ghi RGB-D gốc để phát lại')
-            if scenario.get('c1_capture_only') and not run_info.get('safety_checked'):
-                reasons.append('chưa xác nhận kiểm tra an toàn')
-            if scenario.get('c1_capture_only') and not run_info.get('ground_truth_ready'):
-                reasons.append('chưa xác nhận ground truth độc lập liên tục/đồng bộ')
             if snapshot['elapsed_s'] < expected_s * 0.90:
                 reasons.append('thời lượng ghi chưa đủ')
             if snapshot['frames'] / elapsed_s < AUTO_MIN_FRAME_RATE_HZ:
@@ -1132,8 +1722,17 @@ class MainWindow(QMainWindow):
                 reasons.append('thiếu odometry')
             minimum_target_ratio = float(scenario.get('auto_min_target_presence_ratio', 0.4))
             if target_ratio < minimum_target_ratio:
-                reasons.append('mục tiêu xuất hiện quá ít')
-            minimum_target_loss_s = scenario.get('auto_min_target_loss_duration_s')
+                message = 'mục tiêu xuất hiện ít; giữ tỷ lệ này làm kết quả của lượt'
+                (outcome_warnings if live_trial else reasons).append(message)
+            if (
+                run_info.get('collection_stage') == 'live_robot_e1'
+                and snapshot.get('event_counts', {}).get('sync_marker', 0) < 1
+            ):
+                reasons.append('thiếu mốc đồng bộ video tham chiếu độc lập')
+            minimum_target_loss_s = run_info.get(
+                'auto_min_target_loss_duration_s',
+                scenario.get('auto_min_target_loss_duration_s'),
+            )
             if minimum_target_loss_s is not None:
                 minimum_target_loss_s = float(minimum_target_loss_s)
                 completed_loss = (
@@ -1143,37 +1742,48 @@ class MainWindow(QMainWindow):
                     >= minimum_target_loss_s
                 )
                 if not completed_loss:
-                    reasons.append(
+                    message = (
                         f'chưa ghi nhận mất dấu ≥{minimum_target_loss_s:.1f} giây rồi nhận lại mục tiêu'
                     )
-                maximum_target_loss_s = scenario.get('auto_max_target_loss_duration_s')
+                    (outcome_warnings if live_trial else reasons).append(message)
+                maximum_target_loss_s = run_info.get(
+                    'auto_max_target_loss_duration_s',
+                    scenario.get('auto_max_target_loss_duration_s'),
+                )
                 if (
                     maximum_target_loss_s is not None
                     and snapshot.get('max_completed_crossing_target_loss_duration_s', 0.0)
                     > float(maximum_target_loss_s)
                 ):
-                    reasons.append(
+                    message = (
                         f'thời lượng mất dấu vượt {float(maximum_target_loss_s):.1f} giây'
                     )
+                    (outcome_warnings if live_trial else reasons).append(message)
                 minimum_reacquisition_frames = int(
-                    scenario.get('auto_min_target_reacquisition_stability_frames', 0) or 0
+                    run_info.get(
+                        'auto_min_target_reacquisition_stability_frames',
+                        scenario.get('auto_min_target_reacquisition_stability_frames', 0),
+                    ) or 0
                 )
                 stable_reacquisition_frames = snapshot.get(
                     'max_crossing_target_reacquisition_stable_frames', 0
                 )
                 if stable_reacquisition_frames < minimum_reacquisition_frames:
-                    reasons.append(
+                    message = (
                         f'mục tiêu chưa ổn định đủ {minimum_reacquisition_frames} khung hình sau khi nhận lại'
                     )
+                    (outcome_warnings if live_trial else reasons).append(message)
             if scenario.get('auto_require_tracking_continuity_during_crossing'):
                 crossing_losses = snapshot.get('crossing_target_loss_events', 0)
                 crossing_id_changes = snapshot.get('crossing_target_id_change_count', 0)
                 if crossing_losses or crossing_id_changes:
-                    reasons.append(
+                    message = (
                         'mục tiêu bị mất dấu hoặc đổi ID trong nhánh yêu cầu theo dõi liên tục'
                     )
+                    (outcome_warnings if live_trial else reasons).append(message)
             if valid_roi_ratio < AUTO_MIN_VALID_ROI_RATIO:
-                reasons.append('ROI có độ sâu hợp lệ quá ít')
+                message = 'ROI có ít depth hợp lệ; giữ tỷ lệ này làm kết quả của lượt'
+                (outcome_warnings if live_trial else reasons).append(message)
             if scenario.get('motion_inhibited'):
                 if (
                     snapshot.get('max_abs_command_linear_mps', 0.0) > 1e-6
@@ -1195,6 +1805,7 @@ class MainWindow(QMainWindow):
             quality = {
                 'passed': not reasons,
                 'reasons': reasons,
+                'outcome_warnings': outcome_warnings,
                 'duration_s': round(snapshot['elapsed_s'], 3),
                 'expected_duration_s': expected_s,
                 'frames': snapshot['frames'],
@@ -1250,9 +1861,19 @@ class MainWindow(QMainWindow):
                 'Automatic log sufficiency check',
                 quality,
             )
+        end_event = (
+            'scenario_aborted' if run_info.get('auto_abort')
+            else 'auto_duration_limit_reached' if run_info.get('auto_timeout')
+            else 'scenario_end'
+        )
         experiment_logger.log_event(
-            'scenario_aborted' if run_info.get('auto_abort') else 'scenario_end',
-            'Automatic session aborted by operator' if run_info.get('auto_abort') else 'Automatic protocol duration ended',
+            end_event,
+            (
+                'Automatic session aborted by operator' if run_info.get('auto_abort')
+                else str(run_info.get('auto_timeout_reason') or run_info.get('auto_stop_reason') or 'Automatic duration limit reached')
+                if run_info.get('auto_timeout')
+                else 'Automatic protocol duration ended'
+            ),
             {
                 'scenario_id': run_info.get('scenario_id', ''),
                 'variant': run_info.get('variant', ''),
@@ -1264,37 +1885,50 @@ class MainWindow(QMainWindow):
             },
         )
         experiment_logger.update_metadata(rgbd_segment_end_unix=time.time())
+        self._pause_rgbd_recording()
+        if run_info.get('rgbd_capture_required') or run_info.get('g0_rgbd_test_requested'):
+            recording = experiment_logger.metadata.get('rgbd_recording', {}) or {}
+            bag_path = recording.get('path') or run_info.get('rgbd_session_path') or ''
+            readback = self._probe_rgbd_bag(bag_path)
+            recording.update(readback)
+            recording['active'] = False
+            experiment_logger.update_metadata(rgbd_recording=recording)
+            experiment_logger.log_event(
+                'rgbd_bag_readback',
+                'Kiểm tra mở lại và giải mã bag RGB-D sau lượt đo',
+                {'path': bag_path, **readback},
+            )
         run_dir = experiment_logger.run_dir
         if run_info.get('auto_abort'):
             final_status = 'scenario_aborted'
+        elif run_info.get('auto_timeout'):
+            final_status = 'scenario_incomplete'
         elif quality is not None and not quality.get('passed'):
             final_status = 'scenario_incomplete'
         else:
             final_status = 'scenario_completed'
         experiment_logger.close(final_status)
         experiment_capture_active = False
-        analyzer_path = FilePath(__file__).resolve().parents[1] / 'experiments' / 'scripts' / 'analyze_run.py'
-        try:
-            subprocess.run(
-                [sys.executable, str(analyzer_path), str(run_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+        if run_info.get('research_phase') == 'preflight':
+            g0_passed = self.experiment_panel._has_verified_phase_run('preflight')
             self.experiment_panel.status_label.setText(
-                f"Đã lưu nhật ký và tạo bản tổng hợp: {run_dir}"
+                f"G0 ĐẠT — đã lưu và tự kiểm tra dữ liệu: {run_dir}"
+                if g0_passed else
+                f"G0 đã lưu nhưng CHƯA ĐẠT cổng tự kiểm tra; dữ liệu được giữ tại: {run_dir}. Xem events.csv và run_metadata.json."
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            rospy.logwarn("Could not generate E1 summary for %s: %s", run_dir, exc)
+        else:
             self.experiment_panel.status_label.setText(
-                f"Đã lưu nhật ký; chưa tạo được bản tổng hợp. Thư mục: {run_dir}"
+                f"Đã lưu lượt: {run_dir}. Kiểm tra dữ liệu trước khi đưa vào phân tích."
             )
         self.experiment_run_active = False
         self.current_experiment_run_id = None
         self.current_experiment_scenario_id = None
         self.active_controller_config_id = 'p_tapered'
+        self.current_trial_speed_cap_mps = None
         self.experiment_panel.set_run_quality(quality or {'passed': True})
+        self.experiment_panel.finalize_research_session_run(
+            run_info, run_dir, final_status
+        )
         self.experiment_panel.refresh_progress()
 
     def activate_rotation_mode(self):
@@ -1469,6 +2103,7 @@ class MainWindow(QMainWindow):
 
     def send_velocity_command(self, linear_x=0, angular_z=0, source='controller'):
         global last_command_linear_x, last_command_angular_z, last_command_published
+        publish_start_ns = time.monotonic_ns()
         requested_linear_x = float(linear_x)
         requested_angular_z = float(angular_z)
         if self.experiment_motion_inhibited and (
@@ -1489,12 +2124,28 @@ class MainWindow(QMainWindow):
             linear_x = 0.0
             angular_z = 0.0
             source = 'protocol_motion_lock_blocked'
+        if self.experiment_run_active and self.current_trial_speed_cap_mps is not None:
+            linear_x = np.clip(
+                linear_x,
+                -self.current_trial_speed_cap_mps,
+                self.current_trial_speed_cap_mps,
+            )
+            source = f'{source}_trial_speed_capped'
         cmd = Twist()
         cmd.linear.x = np.clip(linear_x, -MAX_SPEED, MAX_SPEED)
         cmd.angular.z = np.clip(angular_z, -ANGULAR_SPEED, ANGULAR_SPEED)
-        should_publish = control_mode == 'live'
+        panel = getattr(self, 'experiment_panel', None)
+        g0_publish_lock = bool(
+            panel is not None
+            and panel.phase_combo.currentData() == 'preflight'
+        )
+        # G0 is a live-sensor/logging check, but it must never publish to MiR.
+        # Switching the same panel to G1 removes this phase lock; G1's start
+        # gesture also releases experiment_motion_inhibited under its speed cap.
+        should_publish = control_mode == 'live' and not g0_publish_lock
         if should_publish:
             cmd_vel_pub.publish(cmd)
+        publish_end_ns = time.monotonic_ns()
         last_command_linear_x = float(cmd.linear.x)
         last_command_angular_z = float(cmd.angular.z)
         last_command_published = should_publish
@@ -1511,7 +2162,38 @@ class MainWindow(QMainWindow):
                 ros_time_s=rospy.get_time(),
                 source=source,
                 auto_phase_id=auto_phase_id,
+                host_monotonic_ns=publish_end_ns,
+                requested_linear_x_mps=requested_linear_x,
+                requested_angular_z_rps=requested_angular_z,
             )
+            experiment_logger.log_stage_timing(
+                'command_publish',
+                publish_start_ns,
+                publish_end_ns,
+                ros_time_s=rospy.get_time(),
+                stage_status='published' if should_publish else 'shadow_only',
+                note=source,
+            )
+            if (
+                experiment_logger.metadata.get('research_study_id') == 'B'
+                and self.research_resume_command_pending
+                and (abs(last_command_linear_x) > 1e-6 or abs(last_command_angular_z) > 1e-6)
+            ):
+                research_motion_event_state['resume_command_ns'] = publish_end_ns
+                research_motion_event_state['resume_motion_logged'] = False
+                experiment_logger.log_event(
+                    'resume_command',
+                    'Lệnh khác 0 đầu tiên sau khi owner được bắt lại',
+                    {
+                        'target_id': target_id or '',
+                        'linear_x_mps': last_command_linear_x,
+                        'angular_z_rps': last_command_angular_z,
+                        'source': source,
+                    },
+                    ros_time_s=rospy.get_time(),
+                    host_monotonic_ns=publish_end_ns,
+                )
+                self.research_resume_command_pending = False
 
     def get_depth_roi_stats(self, depth_frame, box):
         """Return raw depth quality and the front-edge distance estimate.
@@ -1581,6 +2263,23 @@ class MainWindow(QMainWindow):
 
     def face_recognition_handler(self, frame, person):
         global target_id, is_tracking, is_recognizing, lost_time, is_sound_playing
+        def log_reid_attempt(accepted, reason, best_distance=None, face_count=0):
+            if not self.experiment_run_active or experiment_logger.metadata.get('research_study_id') != 'B':
+                return
+            experiment_logger.log_event(
+                'reid_candidate_evaluated',
+                'Đánh giá candidate danh tính sau khi mất dấu',
+                {
+                    'candidate_id': person.get('id', ''),
+                    'accepted': bool(accepted),
+                    'reason': reason,
+                    'face_count': face_count,
+                    'best_cosine_distance': best_distance,
+                    'accept_threshold': FACE_DISTANCE_THRESHOLD,
+                },
+                ros_time_s=rospy.get_time(),
+            )
+
         x1, y1, x2, y2 = person['box']
         box_x_mid = (x1 + x2) // 2
         face_x_mid = None
@@ -1593,13 +2292,28 @@ class MainWindow(QMainWindow):
         y_mid = min(480, y_mid)
         face_region = frame[y1:y_mid, x1:x2]
         if face_region.size == 0:
+            log_reid_attempt(False, 'empty_face_region')
             return False
         face_region_rgb = cv2.cvtColor(face_region, cv2.COLOR_BGR2RGB)
-        faces = face_app.get(face_region_rgb)
+        try:
+            faces = face_app.get(face_region_rgb)
+        except Exception as exc:
+            rospy.logwarn_throttle(
+                5.0,
+                "InsightFace re-identification failed for candidate %s: %s",
+                person.get('id', ''),
+                exc,
+            )
+            log_reid_attempt(False, 'insightface_inference_error')
+            self.face_status_label.setText("Đang thử nhận lại khuôn mặt…")
+            self.face_status_label.setStyleSheet("font-size: 11pt; color: orange;")
+            return False
 
         if len(faces) >= 5:
+            log_reid_attempt(False, 'too_many_faces', face_count=len(faces))
             return False
         if len(faces) == 0:
+            log_reid_attempt(False, 'no_face', face_count=0)
             return False
 
         max_area_face = None
@@ -1613,6 +2327,7 @@ class MainWindow(QMainWindow):
                 max_area_face = face
 
         if max_area_face is None:
+            log_reid_attempt(False, 'no_selected_face', face_count=len(faces))
             return False
 
         face_embedding = max_area_face.embedding
@@ -1621,11 +2336,14 @@ class MainWindow(QMainWindow):
 
         X_MID_THRESHOLD = 80
         if face_x_mid is None or abs(face_x_mid - box_x_mid) > X_MID_THRESHOLD:
+            log_reid_attempt(False, 'face_outside_person_box', face_count=len(faces))
             return False
 
+        best_distance = float('inf')
         for encoding in target_encodings:
             distance = 1 - np.dot(face_embedding, encoding) / (
                     np.linalg.norm(face_embedding) * np.linalg.norm(encoding))
+            best_distance = min(best_distance, float(distance))
             if distance < FACE_DISTANCE_THRESHOLD:
                 target_id = person['id']
                 is_tracking = True
@@ -1636,14 +2354,51 @@ class MainWindow(QMainWindow):
                 if is_sound_playing:
                     alert_sound.stop()
                     is_sound_playing = False
+                log_reid_attempt(True, 'accepted', best_distance, len(faces))
+                if self.experiment_run_active and experiment_logger.metadata.get('research_study_id') == 'B':
+                    experiment_logger.log_event(
+                        'identity_confirmed',
+                        'ReID/face matcher chấp nhận candidate sau mất dấu',
+                        {
+                            'candidate_id': person.get('id', ''),
+                            'best_cosine_distance': best_distance,
+                            'threshold': FACE_DISTANCE_THRESHOLD,
+                        },
+                        ros_time_s=rospy.get_time(),
+                    )
                 return True
+        log_reid_attempt(False, 'below_identity_threshold', best_distance, len(faces))
         return False
+
+    def _log_timing_stage(self, stage, start_monotonic_ns, end_monotonic_ns, note=''):
+        if not experiment_capture_active:
+            return
+        experiment_logger.log_stage_timing(
+            stage,
+            start_monotonic_ns,
+            end_monotonic_ns,
+            ros_time_s=rospy.get_time(),
+            note=note,
+        )
+
+    def _complete_face_registration_handoff(self):
+        """Defer Qt workflow changes until the current camera-frame callback returns."""
+        try:
+            self.experiment_panel.on_owner_registered()
+        except Exception as exc:
+            rospy.logerr("Không mở được bài đo sau đăng ký mặt: %s", exc)
+            self.status_label.setText(
+                "Đăng ký mặt xong nhưng chưa mở được bài đo; robot vẫn bị khóa. Xem log ứng dụng."
+            )
+            self.experiment_panel.motion_inhibit_requested.emit(True)
 
     def process_frame(self, color_frame, depth_frame):
         global target_id, person_list, is_tracking, is_recognizing, lost_time, current_frame, is_sound_playing
+        yolo_start_ns = time.monotonic_ns()
         color_image = np.asanyarray(color_frame.get_data())
         current_frame = color_image.copy()
         results = yolo_model.track(color_image, persist=True, verbose=False, conf=0.5)
+        self._log_timing_stage('yolo_tracker', yolo_start_ns, time.monotonic_ns())
         person_list = []
         for result in results:
             for box in result.boxes:
@@ -1654,7 +2409,9 @@ class MainWindow(QMainWindow):
                 if box_area < 10000:
                     continue
                 person_id = f"ID{int(box.id)}" if box.id is not None else "ID?"
+                roi_start_ns = time.monotonic_ns()
                 roi_stats = self.get_depth_roi_stats(depth_frame, (x1, y1, x2, y2))
+                self._log_timing_stage('depth_roi', roi_start_ns, time.monotonic_ns(), person_id)
                 distance = roi_stats['median_filtered_m']
                 person_list.append({
                     'id': person_id,
@@ -1666,9 +2423,12 @@ class MainWindow(QMainWindow):
                     'is_target': (person_id == target_id)
                 })
 
+        identity_start_ns = time.monotonic_ns()
         if not self.is_moving_to_goal and not self.is_rotating:
             if is_tracking:
                 if target_id not in [p['id'] for p in person_list]:
+                    if self.experiment_run_active and experiment_logger.metadata.get('research_study_id') == 'B':
+                        self.research_resume_command_pending = True
                     self.target_loss_latched = True
                     self.target_reacquisition_stable_frames = 0
                     distance_history.clear()
@@ -1682,17 +2442,26 @@ class MainWindow(QMainWindow):
             elif is_recognizing and target_encodings:
                 for person in sorted(person_list, key=lambda x: x['distance']):
                     if person['distance'] < 2.5:
-                        if self.face_recognition_handler(color_image, person):
+                        reid_start_ns = time.monotonic_ns()
+                        reidentified = self.face_recognition_handler(color_image, person)
+                        self._log_timing_stage(
+                            'reid_inference', reid_start_ns, time.monotonic_ns(),
+                            f"candidate={person['id']};accepted={int(bool(reidentified))}",
+                        )
+                        if reidentified:
                             break
                 if gesture_command == "follow" and lost_time and (
                         time.time() - lost_time) > DELAY_TIME and not is_sound_playing:
                     alert_sound.play(loops=-1)
                     is_sound_playing = True
 
+        self._log_timing_stage('identity_reacquisition', identity_start_ns, time.monotonic_ns())
         if target_id and not self.is_moving_to_goal and not self.is_rotating:
             target_person = next((p for p in person_list if p['id'] == target_id), None)
             if target_person:
+                gesture_start_ns = time.monotonic_ns()
                 self.detect_gestures(color_image, target_person['box'], depth_frame)
+                self._log_timing_stage('gesture_inference', gesture_start_ns, time.monotonic_ns())
         return color_image
 
     def detect_gestures(self, image, target_box, depth_frame):
@@ -1710,6 +2479,9 @@ class MainWindow(QMainWindow):
         roi_rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
         results = hands.process(roi_rgb)
 
+        if not results.multi_hand_landmarks:
+            self._three_finger_stop_latched = False
+
         if results.multi_hand_landmarks:
             for hand_landmarks in results.multi_hand_landmarks:
                 fingers_up = self.count_fingers(hand_landmarks)
@@ -1726,6 +2498,7 @@ class MainWindow(QMainWindow):
                 else:
                     gesture = None
                     confirm_frames = 0
+                    self._three_finger_stop_latched = False
 
                 if gesture:
                     if gesture == current_gesture:
@@ -1734,6 +2507,9 @@ class MainWindow(QMainWindow):
                             if gesture != "parking":
                                 gesture_command = gesture
                             gesture_frames = 0
+                            if gesture == "stop" and not self._three_finger_stop_latched:
+                                self._three_finger_stop_latched = True
+                                self.experiment_panel.observe_operator_stop_gesture()
                             if gesture == "parking" and self.parking_position is not None and self.parking_orientation is not None:
                                 target_person = next((p for p in person_list if p['id'] == target_id), None)
                                 if target_person and gesture_command == "stop" and target_person['distance'] < 2.0:
@@ -1791,8 +2567,9 @@ class MainWindow(QMainWindow):
             return 0.0, 0.0, distance_error
 
         kp = float(profile.get('linear_kp_mps_per_m', 0.75))
-        forward_cap = float(profile.get('max_forward_speed_mps', 0.35))
-        reverse_cap = float(profile.get('max_reverse_speed_mps', 0.25))
+        forward_cap, reverse_cap = effective_linear_speed_caps(
+            profile, self.current_trial_speed_cap_mps
+        )
         target_speed = float(np.clip(kp * distance_error, -reverse_cap, forward_cap))
         self.controller_linear_target_mps = target_speed
 
@@ -1822,6 +2599,8 @@ class MainWindow(QMainWindow):
         angular_z = 0.0
         if abs(distance_error) > deadband_m:
             angular_z = -ANGULAR_SPEED * ((float(center_x) - 320.0) / 320.0)
+            angular_cap = float(profile.get('max_angular_speed_rps', ANGULAR_SPEED))
+            angular_z = float(np.clip(angular_z, -angular_cap, angular_cap))
         return limited_speed, angular_z, distance_error
 
     def control_robot(self):
@@ -1832,7 +2611,55 @@ class MainWindow(QMainWindow):
         if target_id and person_list:
             target_person = next((p for p in person_list if p['id'] == target_id), None)
 
+        target_present_now = bool(target_person is not None and target_id and is_tracking)
+        if profile.get('target_loss_stop_latch'):
+            current_target_id = str(target_id or '')
+            loss_reason = ''
+            if self._controller_target_was_present and not target_present_now:
+                loss_reason = 'target_lost'
+            elif (
+                target_present_now
+                and self._controller_last_target_id
+                and current_target_id != self._controller_last_target_id
+            ):
+                loss_reason = 'target_id_changed'
+            if loss_reason:
+                already_latched = self.target_loss_latched
+                self.target_loss_latched = True
+                self.target_reacquisition_stable_frames = 0
+                distance_history.clear()
+                front_gap_history.clear()
+                if self.experiment_run_active and not already_latched:
+                    experiment_logger.log_event(
+                        'live_target_loss_latched' if loss_reason == 'target_lost'
+                        else 'live_target_id_change_latched',
+                        'E1 live: lệnh về 0; chờ đúng mục tiêu ổn định trước khi chạy lại',
+                        {
+                            'target_id': current_target_id,
+                            'required_stable_frames': int(
+                                profile.get('target_reacquisition_stable_frames', 10)
+                            ),
+                            'c1_version': C1_VERSION if profile.get('c1_range_integrity_gate') else '',
+                            'ros_time_s': rospy.get_time(),
+                        },
+                    )
+            if target_present_now:
+                self._controller_last_target_id = current_target_id
+            self._controller_target_was_present = target_present_now
+
         distance_sample_valid = False
+        controller_sample_accepted = False
+        current_camera_depth = 0.0
+        controller_input_distance = None
+        controller_input_state = 'target_missing'
+        zero_fallback_used = False
+        c1_active = bool(profile.get('c1_range_integrity_gate', False))
+        self.c1_decision = {
+            'accepted': False,
+            'state': 'disabled',
+            'delta_m': None,
+            'allowed_delta_m': None,
+        }
         raw_distance_too_close = False
         if target_person:
             try:
@@ -1848,13 +2675,66 @@ class MainWindow(QMainWindow):
                 raw_distance_too_close = (
                     distance_sample_valid and current_camera_depth <= MIN_DISTANCE
                 )
+                if distance_sample_valid:
+                    controller_input_distance = current_camera_depth
+                    controller_input_state = 'valid_sample'
+                else:
+                    controller_input_state = 'invalid_depth_hold_zero'
             except (TypeError, ValueError):
                 current_camera_depth = 0.0
                 roi_stats = {}
-            if distance_sample_valid:
-                distance_history.append(current_camera_depth)
+                controller_input_state = 'invalid_depth_hold_zero'
+        if c1_active:
+            self.c1_decision = self.c1_gate.evaluate(
+                distance_m=current_camera_depth,
+                sample_valid=distance_sample_valid,
+                target_present=target_person is not None and is_tracking,
+                target_id=target_id,
+                timestamp_s=time.monotonic(),
+            )
+            controller_sample_accepted = bool(
+                distance_sample_valid and self.c1_decision.get('accepted')
+            )
+            if controller_sample_accepted:
+                controller_input_distance = current_camera_depth
+                controller_input_state = 'c1_accepted'
+            elif target_person is not None:
+                controller_input_state = f"c1_{self.c1_decision.get('state', 'rejected')}"
+            if self.c1_decision.get('state') in {'target_missing', 'target_id_changed'}:
+                distance_history.clear()
+                front_gap_history.clear()
+            if self.c1_decision.get('state') == 'frame_gap_rebaseline':
+                distance_history.clear()
+                front_gap_history.clear()
+            if self.c1_decision.get('state') == 'target_id_changed':
+                self.target_loss_latched = True
+                self.target_reacquisition_stable_frames = 0
+                experiment_logger.log_event(
+                    'c1_target_id_change_hold',
+                    'C1 dừng lệnh và chờ mục tiêu ổn định sau khi mã theo dõi thay đổi',
+                    {'target_id': target_id or '', 'c1_version': C1_VERSION},
+                )
+        else:
+            controller_sample_accepted = distance_sample_valid
+            if (
+                not distance_sample_valid
+                and target_person is not None
+                and target_present_now
+                and profile.get('invalid_depth_policy') == 'zero_fallback_for_detected_target'
+            ):
+                # A reproduces the zero-fill ablation only while the selected
+                # person is still tracked. Target loss remains a shared stop
+                # condition for all live profiles.
+                controller_sample_accepted = True
+                controller_input_distance = 0.0
+                controller_input_state = 'zero_fallback'
+                zero_fallback_used = True
+
+        if target_person:
+            if controller_sample_accepted:
+                distance_history.append(controller_input_distance)
                 current_front_gap = target_person.get('front_gap_m', 0.0)
-                if np.isfinite(current_front_gap) and current_front_gap > 0:
+                if distance_sample_valid and np.isfinite(current_front_gap) and current_front_gap > 0:
                     front_gap_history.append(current_front_gap)
             smoothed_distance = np.mean(distance_history) if distance_history else None
             if smoothed_distance is None:
@@ -1865,20 +2745,36 @@ class MainWindow(QMainWindow):
             smoothed_distance = None
             self.distance_label.setText("Khoảng cách từ camera: --.-- m")
         self.controller_distance_sample_valid = distance_sample_valid
-        if target_person and not distance_sample_valid:
+        self.controller_sample_accepted = controller_sample_accepted
+        self.controller_input_distance_m = controller_input_distance
+        self.controller_input_state = controller_input_state
+        self.controller_zero_fallback_used = zero_fallback_used
+        if self.controller_zero_fallback_used:
+            self.distance_label.setText(
+                f"Depth ROI lỗi — nhánh A dùng zero-fallback; khoảng cách lọc: {smoothed_distance:.2f} m"
+                if smoothed_distance is not None
+                else "Depth ROI lỗi — nhánh A zero-fallback (0)"
+            )
+        elif target_person and not distance_sample_valid:
             if smoothed_distance is None:
                 self.distance_label.setText("Khoảng cách từ camera: --.-- m (mẫu lỗi)")
             else:
                 self.distance_label.setText(
                     f"Khoảng cách đã lọc: {smoothed_distance:.2f} m — mẫu mới lỗi, robot dừng"
                 )
+        elif c1_active and target_person and not controller_sample_accepted:
+            self.distance_label.setText(
+                f"C1 loại mẫu khoảng cách ({self.c1_decision.get('state')}); lệnh giữ 0"
+            )
 
         if self.target_loss_latched:
-            if is_tracking and target_person and distance_sample_valid:
+            if is_tracking and target_person and distance_sample_valid and controller_sample_accepted:
                 self.target_reacquisition_stable_frames += 1
             else:
                 self.target_reacquisition_stable_frames = 0
-            required_stable_frames = 10
+            required_stable_frames = int(
+                profile.get('target_reacquisition_stable_frames', 10)
+            )
             if self.target_reacquisition_stable_frames >= required_stable_frames:
                 self.target_loss_latched = False
                 experiment_logger.log_event(
@@ -1893,7 +2789,7 @@ class MainWindow(QMainWindow):
         angular_z = 0.0
         can_calculate_follow = bool(
             smoothed_distance is not None
-            and distance_sample_valid
+            and controller_sample_accepted
             and not raw_distance_too_close
             and target_person is not None
             and target_id
@@ -1942,8 +2838,12 @@ class MainWindow(QMainWindow):
             self.controller_linear_target_mps = float(
                 np.clip(
                     float(profile.get('linear_kp_mps_per_m', 0.75)) * distance_error,
-                    -float(profile.get('max_reverse_speed_mps', 0.25)),
-                    float(profile.get('max_forward_speed_mps', 0.35)),
+                    -effective_linear_speed_caps(
+                        profile, self.current_trial_speed_cap_mps
+                    )[1],
+                    effective_linear_speed_caps(
+                        profile, self.current_trial_speed_cap_mps
+                    )[0],
                 )
                 if abs(distance_error) > float(profile.get('deadband_m', DISTANCE_TOLERANCE))
                 and smoothed_distance > MIN_DISTANCE else 0.0
@@ -1974,6 +2874,11 @@ class MainWindow(QMainWindow):
             elif not distance_sample_valid:
                 self.status_label.setText("Độ sâu không hợp lệ — robot dừng an toàn")
                 self.status_label.setStyleSheet("font-size: 12pt; color: red;")
+            elif c1_active and not controller_sample_accepted:
+                self.status_label.setText(
+                    "C1 phát hiện mẫu khoảng cách bất thường — tạm giữ lệnh 0"
+                )
+                self.status_label.setStyleSheet("font-size: 12pt; color: orange;")
             elif raw_distance_too_close:
                 self.status_label.setText("Quá gần — dừng robot an toàn")
                 self.status_label.setStyleSheet("font-size: 12pt; color: red;")
@@ -2021,13 +2926,24 @@ class MainWindow(QMainWindow):
         elif gesture_command == 'stop':
             gate_state = 'stop'
         elif target_stats.get('empty', True):
-            gate_state = 'invalid_depth'
+            gate_state = (
+                'zero_fallback'
+                if self.controller_zero_fallback_used else 'invalid_depth'
+            )
         elif camera_depth_smoothed != '' and camera_depth_smoothed > DESIRED_DISTANCE + DISTANCE_TOLERANCE:
             gate_state = 'forward'
         elif camera_depth_smoothed != '' and camera_depth_smoothed < DESIRED_DISTANCE - DISTANCE_TOLERANCE:
             gate_state = 'backward'
         else:
             gate_state = 'hold'
+        c1_active = bool(profile.get('c1_range_integrity_gate', False))
+        if (
+            c1_active
+            and target_person
+            and not self.controller_sample_accepted
+            and self.c1_decision.get('state') not in {'disabled', 'target_missing'}
+        ):
+            gate_state = f"c1_{self.c1_decision.get('state', 'rejected')}"
 
         def frame_value(frame, method_name):
             try:
@@ -2052,6 +2968,13 @@ class MainWindow(QMainWindow):
         target_box = target_person.get('box') if target_person else ('', '', '', '')
         center = target_person.get('center') if target_person else ('', '')
         row = {
+            'host_receive_monotonic_ns': getattr(
+                self, '_current_frame_receive_monotonic_ns', ''
+            ),
+            'sensor_clock_domain': getattr(
+                self, '_current_sensor_clock_domain', 'unknown'
+            ),
+            'decision_id': getattr(self, 'current_decision_id', ''),
             'ros_time_s': rospy.get_time(),
             'auto_phase_id': (
                 getattr(self.experiment_panel, 'current_phase_id', '')
@@ -2106,6 +3029,14 @@ class MainWindow(QMainWindow):
             'ground_truth_distance_m': '',
             'distance_error_to_ground_truth_m': '',
             'gate_state': gate_state,
+            'c1_state': self.c1_decision.get('state', 'disabled') if c1_active else '',
+            'c1_sample_accepted': (
+                bool(self.controller_sample_accepted) if c1_active else ''
+            ),
+            'c1_range_delta_m': self.c1_decision.get('delta_m', '') if c1_active else '',
+            'c1_allowed_delta_m': (
+                self.c1_decision.get('allowed_delta_m', '') if c1_active else ''
+            ),
             'gesture_command': gesture_command or '',
             'is_tracking': bool(is_tracking),
             'is_recognizing': bool(is_recognizing),
@@ -2114,6 +3045,9 @@ class MainWindow(QMainWindow):
             'is_rotating': bool(self.is_rotating),
             'controller_profile_id': profile.get('profile_id', self.active_controller_config_id),
             'distance_sample_valid': self.controller_distance_sample_valid,
+            'controller_input_distance_m': self.controller_input_distance_m,
+            'controller_input_state': self.controller_input_state,
+            'controller_zero_fallback_used': self.controller_zero_fallback_used,
             'controller_requested_linear_x_mps': self.controller_linear_target_mps,
             'controller_rate_limited_linear_x_mps': self.controller_linear_limited_mps,
             'controller_angular_z_rps': self.controller_angular_target_rps,
@@ -2134,13 +3068,55 @@ class MainWindow(QMainWindow):
         self.experiment_frame_idx += 1
 
     def update_gui(self):
+        if self._closing:
+            return
+        frame_loop_start_ns = time.monotonic_ns()
         try:
+            camera_wait_start_ns = time.monotonic_ns()
             frames = pipeline.wait_for_frames()
+            self._current_frame_receive_monotonic_ns = time.monotonic_ns()
+            align_start_ns = time.monotonic_ns()
             aligned_frames = align.process(frames)
+            align_end_ns = time.monotonic_ns()
             depth_frame = aligned_frames.get_depth_frame()
             color_frame = aligned_frames.get_color_frame()
             if not depth_frame or not color_frame:
+                experiment_logger.set_frame_context(None, None, '')
+                self._log_timing_stage(
+                    'camera_wait', camera_wait_start_ns,
+                    self._current_frame_receive_monotonic_ns,
+                    'no_complete_rgbd_frame',
+                )
+                self._log_timing_stage(
+                    'rgbd_align', align_start_ns, align_end_ns,
+                    'no_complete_rgbd_frame',
+                )
+                self._log_timing_stage(
+                    'frame_acquire', frame_loop_start_ns, time.monotonic_ns(),
+                    'missing_color_or_depth',
+                )
                 return
+            try:
+                self._current_sensor_clock_domain = str(
+                    color_frame.get_frame_timestamp_domain()
+                )
+            except Exception:
+                self._current_sensor_clock_domain = 'unknown'
+            source_frame_id = color_frame.get_frame_number()
+            self.current_decision_id = (
+                f"{experiment_logger.run_id}:{self.experiment_frame_idx}"
+                if self.experiment_run_active else ""
+            )
+            experiment_logger.set_frame_context(
+                self.experiment_frame_idx if self.experiment_run_active else None,
+                source_frame_id,
+                self.current_decision_id,
+            )
+            self._log_timing_stage(
+                'camera_wait', camera_wait_start_ns,
+                self._current_frame_receive_monotonic_ns,
+            )
+            self._log_timing_stage('rgbd_align', align_start_ns, align_end_ns)
             color_image = self.process_frame(color_frame, depth_frame)
 
             # Calculate person_map_pos
@@ -2186,16 +3162,45 @@ class MainWindow(QMainWindow):
                 follow_enabled=bool(is_tracking and target_id and gesture_command == "follow" and not self.is_idle),
                 target_distance_m=target_distance_m,
             )
+            if not self.experiment_panel.run_active:
+                if self.experiment_panel.phase_combo.currentData() == "preflight":
+                    self.experiment_panel.observe_g0_start_gesture(gesture_command)
+                elif self.experiment_panel.phase_combo.currentData() == "g1":
+                    self.experiment_panel.observe_g1_start_gesture(gesture_command)
+            control_start_ns = time.monotonic_ns()
             self.control_robot()
+            self._log_timing_stage('controller_decision', control_start_ns, time.monotonic_ns())
             self.experiment_panel.update_controller_safety_state(
                 is_tracking=is_tracking,
                 loss_latched=self.target_loss_latched,
                 stable_frames=self.target_reacquisition_stable_frames,
             )
             self.log_experiment_frame(color_frame, depth_frame, color_image)
+            if (
+                self.experiment_run_active
+                and experiment_logger.metadata.get('research_phase') == 'preflight'
+            ):
+                g0_target = next(
+                    (person for person in person_list if person['id'] == target_id),
+                    None,
+                ) if target_id else None
+                self.experiment_panel.observe_g0_frame(
+                    gesture_command=gesture_command,
+                    target_present=bool(is_tracking and g0_target),
+                    controller_input_state=getattr(self, 'controller_input_state', ''),
+                )
+            elif (
+                self.experiment_run_active
+                and experiment_logger.metadata.get('research_phase') == 'g1'
+            ):
+                self.experiment_panel.observe_g1_frame(gesture_command)
+            self._log_timing_stage('frame_loop', frame_loop_start_ns, time.monotonic_ns())
         except Exception as e:
             print(f"Error: {e}")
-            experiment_logger.log_event('frame_error', str(e))
+            experiment_logger.log_event(
+                'frame_error', str(e), ros_time_s=rospy.get_time(),
+                host_monotonic_ns=time.monotonic_ns(),
+            )
 
     def on_video_click(self, event):
         global target_id, target_encodings, encoding_step, is_tracking, is_recognizing, gesture_command, target_brightness, target_histogram
@@ -2206,12 +3211,15 @@ class MainWindow(QMainWindow):
 
         # Adjust for label centering
         label_size = self.video_label.size()
-        frame_width, frame_height = 640, 480
+        frame_height, frame_width = current_frame.shape[:2]
         offset_x = (label_size.width() - frame_width) // 2
         offset_y = (label_size.height() - frame_height) // 2
         x -= offset_x
         y -= offset_y
         if x < 0 or y < 0 or x >= frame_width or y >= frame_height:
+            return
+
+        if self.experiment_panel.set_geometry_pixel_from_preview(x, y):
             return
 
         for person in person_list:
@@ -2267,8 +3275,11 @@ class MainWindow(QMainWindow):
                     gesture_command = "stop"
                     self.face_status_label.setText("Hoàn thành bước 3/3")
                     self.face_status_label.setStyleSheet("font-size: 11pt; color: green;")
-                    self.status_label.setText("Đã đăng ký khuôn mặt — robot đang tạm dừng")
+                    self.status_label.setText(
+                        "Đã đăng ký khuôn mặt — đang tự mở bài đo kế tiếp; làm theo hướng dẫn trên giao diện"
+                    )
                     self.status_label.setStyleSheet("font-size: 12pt; color: green;")
+                    QTimer.singleShot(0, self._complete_face_registration_handoff)
                     QTimer.singleShot(2000, lambda: self.face_status_label.setText("Đã đăng ký khuôn mặt"))
                     QTimer.singleShot(2000,
                                       lambda: self.face_status_label.setStyleSheet("font-size: 11pt; color: green;"))
@@ -2339,6 +3350,13 @@ class MainWindow(QMainWindow):
 
     def send_goal(self, x, y):
         global gesture_command, is_alert2_playing
+        if self._live_e1_run_active():
+            experiment_logger.log_event(
+                'move_base_goal_blocked',
+                'E1 live chỉ cho phép lệnh vận tốc giới hạn của profile thử nghiệm',
+                {'x_m': x, 'y_m': y, 'scenario_id': self.current_experiment_scenario_id or ''},
+            )
+            return
         if self._suppress_occlusion_navigation_goal('send_goal'):
             gesture_command = 'stop'
             return
@@ -2396,6 +3414,13 @@ class MainWindow(QMainWindow):
 
     def send_goal_parking(self, x_parking, y_parking, z_parking, w_parking):
         global is_alert2_playing, gesture_command
+        if self._live_e1_run_active():
+            experiment_logger.log_event(
+                'move_base_goal_blocked',
+                'E1 live chặn goal điều hướng để giữ đúng profile vận tốc thử nghiệm',
+                {'scenario_id': self.current_experiment_scenario_id or ''},
+            )
+            return
         if self._suppress_occlusion_navigation_goal('send_goal_parking'):
             gesture_command = 'stop'
             return
@@ -2457,6 +3482,20 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         global experiment_capture_active
+        global rgbd_recorder
+        global active_research_panel
+        if self._closing:
+            event.accept()
+            return
+        self._closing = True
+        for timer_name in ('timer', 'position_timer', 'map_timer', 'rotation_timer'):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                timer.stop()
+        panel = getattr(self, 'experiment_panel', None)
+        if panel is not None:
+            panel.shutdown_timers()
+        active_research_panel = None
         self.send_velocity_command(0, 0)
         if self.experiment_run_active:
             experiment_logger.log_event(
@@ -2466,6 +3505,8 @@ class MainWindow(QMainWindow):
             )
             self.experiment_run_active = False
         experiment_capture_active = False
+        self._pause_rgbd_recording()
+        rgbd_recorder = None
         pipeline.stop()
         if is_sound_playing:
             alert_sound.stop()

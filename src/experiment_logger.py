@@ -79,9 +79,39 @@ def _container_memory_limit_bytes() -> Optional[int]:
 class ExperimentLogger:
     """Write one self-contained directory for one application run."""
 
+    EVENT_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "event",
+        "message", "data_json",
+    ]
+    STAGE_TIMING_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "ros_time_s", "host_monotonic_ns",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "stage",
+        "stage_status", "start_monotonic_ns", "end_monotonic_ns", "duration_ms",
+        "queue_wait_ms", "timestamp_domain", "note",
+    ]
+    GAP_REFERENCE_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "g_ref_m",
+        "datum", "method", "quality", "uncertainty_m", "observer_id", "note",
+    ]
+    STUDY_MEASUREMENT_FIELDS = [
+        "wall_time_utc", "wall_time_unix", "host_monotonic_ns", "ros_time_s",
+        "run_id", "frame_idx", "source_frame_id", "decision_id", "study_id",
+        "study_phase", "condition_id", "block_id",
+        "replicate_id", "measurement_type", "distance_index", "placement_index", "g_ref_m",
+        "planned_distance_m",
+        "partition", "pitch_deg", "camera_height_m", "front_offset_m", "pixel_x", "pixel_y",
+        "camera_y_m", "camera_z_m", "target_height_m", "method", "quality",
+        "uncertainty_m", "note",
+    ]
+
     FRAME_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_receive_monotonic_ns",
+        "sensor_clock_domain",
+        "decision_id",
         "ros_time_s",
         "auto_phase_id",
         "frame_idx",
@@ -133,6 +163,10 @@ class ExperimentLogger:
         "ground_truth_distance_m",
         "distance_error_to_ground_truth_m",
         "gate_state",
+        "c1_state",
+        "c1_sample_accepted",
+        "c1_range_delta_m",
+        "c1_allowed_delta_m",
         "gesture_command",
         "is_tracking",
         "is_recognizing",
@@ -141,6 +175,9 @@ class ExperimentLogger:
         "is_rotating",
         "controller_profile_id",
         "distance_sample_valid",
+        "controller_input_distance_m",
+        "controller_input_state",
+        "controller_zero_fallback_used",
         "controller_requested_linear_x_mps",
         "controller_rate_limited_linear_x_mps",
         "controller_angular_z_rps",
@@ -164,8 +201,14 @@ class ExperimentLogger:
     COMMAND_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_monotonic_ns",
+        "frame_idx",
+        "source_frame_id",
+        "decision_id",
         "ros_time_s",
         "auto_phase_id",
+        "requested_linear_x_mps",
+        "requested_angular_z_rps",
         "linear_x_mps",
         "angular_z_rps",
         "published",
@@ -176,6 +219,7 @@ class ExperimentLogger:
     ODOM_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_receive_monotonic_ns",
         "ros_time_s",
         "odom_stamp_s",
         "x_m",
@@ -191,6 +235,7 @@ class ExperimentLogger:
     GROUND_TRUTH_FIELDS = [
         "wall_time_utc",
         "wall_time_unix",
+        "host_monotonic_ns",
         "ros_time_s",
         "frame_idx",
         "robot_person_separation_m",
@@ -210,9 +255,9 @@ class ExperimentLogger:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         requested_root = root or os.environ.get("EXPERIMENT_LOG_ROOT", "/app/experiments/logs")
-        requested_run_id = run_id or os.environ.get("EXPERIMENT_RUN_ID", "")
-        config_name = config_name or os.environ.get("EXPERIMENT_CONFIG", "runtime_baseline")
-        scenario = scenario or os.environ.get("EXPERIMENT_SCENARIO", "unspecified")
+        requested_run_id = run_id or ""
+        config_name = config_name or "runtime_baseline"
+        scenario = scenario or "unspecified"
         control_mode = control_mode or os.environ.get("MIR_CONTROL_MODE", "live")
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -238,6 +283,7 @@ class ExperimentLogger:
         self._lock = threading.RLock()
         self._closed = False
         self._last_frame_time: Optional[float] = None
+        self._last_frame_receive_monotonic_ns: Optional[int] = None
         self._latest_odom: Dict[str, Any] = {}
         self._frame_count = 0
         self._target_frame_count = 0
@@ -248,7 +294,12 @@ class ExperimentLogger:
         self._published_nonzero_command_count = 0
         self._odom_count = 0
         self._event_count = 0
+        self._event_counts: Dict[str, int] = {}
         self._ground_truth_count = 0
+        self._stage_timing_count = 0
+        self._gap_reference_count = 0
+        self._study_measurement_count = 0
+        self._latest_frame_context: Dict[str, Any] = {}
         self._last_auto_target_present: Optional[bool] = None
         self._last_auto_target_id: Optional[str] = None
         self._target_loss_started_unix: Optional[float] = None
@@ -275,13 +326,25 @@ class ExperimentLogger:
             self._frame_file, self._frame_writer = self._open_csv("frames.csv", self.FRAME_FIELDS)
             self._command_file, self._command_writer = self._open_csv("commands.csv", self.COMMAND_FIELDS)
             self._odom_file, self._odom_writer = self._open_csv("odometry.csv", self.ODOM_FIELDS)
+            self._event_csv_file, self._event_csv_writer = self._open_csv(
+                "events.csv", self.EVENT_FIELDS
+            )
+            self._stage_timing_file, self._stage_timing_writer = self._open_csv(
+                "stage_timing.csv", self.STAGE_TIMING_FIELDS
+            )
+            self._gap_reference_file, self._gap_reference_writer = self._open_csv(
+                "gap_reference.csv", self.GAP_REFERENCE_FIELDS
+            )
+            self._study_measurement_file, self._study_measurement_writer = self._open_csv(
+                "study_measurements.csv", self.STUDY_MEASUREMENT_FIELDS
+            )
             self._event_file = self.run_dir / "events.jsonl"
             self._event_handle = self._event_file.open("a", encoding="utf-8", buffering=1)
             self._files.append(self._event_handle)
             self._create_run_templates()
 
             self.metadata: Dict[str, Any] = {
-                "schema_version": 3,
+                "schema_version": 5,
                 "run_id": self.run_id,
                 "config_name": self.config_name,
                 "scenario": self.scenario,
@@ -310,6 +373,7 @@ class ExperimentLogger:
         except Exception as exc:  # Logging must never prevent robot startup.
             self.enabled = False
             print(f"[experiment_logger] disabled: {exc}", file=sys.stderr)
+            self._close_files()
 
         atexit.register(self.close)
 
@@ -348,11 +412,13 @@ class ExperimentLogger:
     def _write_metadata(self) -> None:
         metadata_path = self.run_dir / "run_metadata.json"
         temporary_path = self.run_dir / "run_metadata.json.tmp"
-        temporary_path.write_text(
-            json.dumps(self.metadata, ensure_ascii=False, indent=2, default=str) + "\n",
-            encoding="utf-8",
-        )
+        serialized = json.dumps(self.metadata, ensure_ascii=False, indent=2, default=str) + "\n"
+        temporary_path.write_text(serialized, encoding="utf-8")
         temporary_path.replace(metadata_path)
+        manifest_path = self.run_dir / "manifest.json"
+        manifest_temporary = self.run_dir / "manifest.json.tmp"
+        manifest_temporary.write_text(serialized, encoding="utf-8")
+        manifest_temporary.replace(manifest_path)
 
     def update_metadata(self, **values: Any) -> None:
         if not self.enabled:
@@ -366,370 +432,4 @@ class ExperimentLogger:
 
     def _handle_error(self, exc: Exception) -> None:
         print(f"[experiment_logger] write failed: {exc}", file=sys.stderr)
-        self.enabled = False
-
-    def log_event(self, event: str, message: str = "", data: Optional[Dict[str, Any]] = None) -> None:
-        if not self.enabled:
-            return
-        record = {
-            "wall_time_utc": _utc_iso(),
-            "wall_time_unix": time.time(),
-            "event": event,
-            "message": message,
-            "data": data or {},
-        }
-        with self._lock:
-            try:
-                self._event_handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-                self._event_count += 1
-            except Exception as exc:
-                self._handle_error(exc)
-
-    def log_command(
-        self,
-        linear_x_mps: float,
-        angular_z_rps: float,
-        published: bool,
-        ros_time_s: Optional[float] = None,
-        source: str = "controller",
-        auto_phase_id: str = "",
-    ) -> None:
-        if not self.enabled:
-            return
-        now = time.time()
-        row = {
-            "wall_time_utc": _utc_iso(now),
-            "wall_time_unix": now,
-            "ros_time_s": _as_float(ros_time_s),
-            "auto_phase_id": auto_phase_id or "",
-            "linear_x_mps": _as_float(linear_x_mps),
-            "angular_z_rps": _as_float(angular_z_rps),
-            "published": int(bool(published)),
-            "control_mode": self.control_mode,
-            "source": source,
-        }
-        with self._lock:
-            try:
-                self._command_writer.writerow(row)
-                self._command_count += 1
-                self._max_abs_command_linear_mps = max(
-                    self._max_abs_command_linear_mps, abs(float(linear_x_mps))
-                )
-                self._max_abs_command_angular_rps = max(
-                    self._max_abs_command_angular_rps, abs(float(angular_z_rps))
-                )
-                if published and (
-                    abs(float(linear_x_mps)) > 1e-6
-                    or abs(float(angular_z_rps)) > 1e-6
-                ):
-                    self._published_nonzero_command_count += 1
-            except Exception as exc:
-                self._handle_error(exc)
-
-    def log_ground_truth(
-        self,
-        robot_person_separation_m: float,
-        ros_time_s: Optional[float] = None,
-        frame_idx: Optional[int] = None,
-        reference_definition: str = "",
-        source: str = "",
-        quality: str = "manual_independent_measurement",
-        note: str = "",
-    ) -> None:
-        """Persist one independently measured separation marker and its frame link."""
-        if not self.enabled:
-            return
-        now = time.time()
-        row = {
-            "wall_time_utc": _utc_iso(now),
-            "wall_time_unix": now,
-            "ros_time_s": _as_float(ros_time_s),
-            "frame_idx": "" if frame_idx is None else int(frame_idx),
-            "robot_person_separation_m": _as_float(robot_person_separation_m),
-            "reference_definition": reference_definition,
-            "source": source,
-            "quality": quality,
-            "note": note,
-        }
-        with self._lock:
-            try:
-                self._ground_truth_writer.writerow(row)
-                self._ground_truth_count += 1
-                self._event_handle.write(json.dumps({
-                    "wall_time_utc": row["wall_time_utc"],
-                    "wall_time_unix": now,
-                    "ros_time_s": row["ros_time_s"],
-                    "event": "ground_truth_sample",
-                    "message": "Operator recorded an independent distance marker",
-                    "data": {
-                        "frame_idx": row["frame_idx"],
-                        "robot_person_separation_m": row["robot_person_separation_m"],
-                        "reference_definition": reference_definition,
-                        "source": source,
-                        "quality": quality,
-                        "note": note,
-                    },
-                }, ensure_ascii=False, default=str) + "\n")
-                self._event_count += 1
-            except Exception as exc:
-                self._handle_error(exc)
-
-    def log_odom(
-        self,
-        ros_time_s: Optional[float],
-        odom_stamp_s: Optional[float],
-        x_m: float,
-        y_m: float,
-        z_m: float,
-        yaw_rad: float,
-        linear_x_mps: float,
-        linear_y_mps: float,
-        linear_z_mps: float,
-        angular_z_rps: float,
-    ) -> None:
-        if not self.enabled:
-            return
-        now = time.time()
-        row = {
-            "wall_time_utc": _utc_iso(now),
-            "wall_time_unix": now,
-            "ros_time_s": _as_float(ros_time_s),
-            "odom_stamp_s": _as_float(odom_stamp_s),
-            "x_m": _as_float(x_m),
-            "y_m": _as_float(y_m),
-            "z_m": _as_float(z_m),
-            "yaw_rad": _as_float(yaw_rad),
-            "linear_x_mps": _as_float(linear_x_mps),
-            "linear_y_mps": _as_float(linear_y_mps),
-            "linear_z_mps": _as_float(linear_z_mps),
-            "angular_z_rps": _as_float(angular_z_rps),
-        }
-        self._latest_odom = {
-            "odom_stamp_s": row["odom_stamp_s"],
-            "odom_x_m": row["x_m"],
-            "odom_y_m": row["y_m"],
-            "odom_yaw_rad": row["yaw_rad"],
-            "odom_linear_x_mps": row["linear_x_mps"],
-            "odom_linear_y_mps": row["linear_y_mps"],
-            "odom_angular_z_rps": row["angular_z_rps"],
-        }
-        with self._lock:
-            try:
-                self._odom_writer.writerow(row)
-                self._odom_count += 1
-            except Exception as exc:
-                self._handle_error(exc)
-
-    def progress_snapshot(self) -> Dict[str, Any]:
-        """Return thread-safe counters used by the automatic capture gate."""
-        with self._lock:
-            return {
-                "elapsed_s": max(0.0, time.time() - self._start_unix),
-                "frames": self._frame_count,
-                "target_frames": self._target_frame_count,
-                "valid_roi_frames": self._valid_roi_frame_count,
-                "commands": self._command_count,
-                "max_abs_command_linear_mps": self._max_abs_command_linear_mps,
-                "max_abs_command_angular_rps": self._max_abs_command_angular_rps,
-                "published_nonzero_command_count": self._published_nonzero_command_count,
-                "odometry": self._odom_count,
-                "ground_truth_samples": self._ground_truth_count,
-                "target_loss_events": self._target_loss_event_count,
-                "target_reacquisition_events": self._target_reacquisition_event_count,
-                "target_id_change_count": self._target_id_change_count,
-                "max_completed_target_loss_duration_s": round(
-                    self._max_completed_target_loss_duration_s, 4
-                ),
-                "max_target_reacquisition_stable_frames": self._max_target_reacquisition_stable_frames,
-                "max_crossing_target_reacquisition_stable_frames": self._max_crossing_target_reacquisition_stable_frames,
-                "crossing_target_loss_events": self._crossing_target_loss_event_count,
-                "crossing_target_reacquisition_events": self._crossing_target_reacquisition_event_count,
-                "crossing_target_id_change_count": self._crossing_target_id_change_count,
-                "max_completed_crossing_target_loss_duration_s": round(
-                    self._max_completed_crossing_target_loss_duration_s, 4
-                ),
-            }
-
-    def log_frame(self, row: Dict[str, Any]) -> None:
-        if not self.enabled:
-            return
-        now = time.time()
-        previous_time = self._last_frame_time
-        frame_period = now - previous_time if previous_time is not None else ""
-        measured_fps = 1.0 / frame_period if frame_period and frame_period > 0 else ""
-        self._last_frame_time = now
-        full_row = {
-            "wall_time_utc": _utc_iso(now),
-            "wall_time_unix": now,
-            "frame_period_s": _as_float(row.get("frame_period_s", frame_period)),
-            "measured_fps": _as_float(row.get("measured_fps", measured_fps)),
-            "control_mode": self.control_mode,
-        }
-        full_row.update(self._latest_odom)
-        full_row.update(row)
-        full_row.setdefault("wall_time_utc", _utc_iso(now))
-        full_row.setdefault("wall_time_unix", now)
-        full_row.setdefault("frame_period_s", _as_float(frame_period))
-        full_row.setdefault("measured_fps", _as_float(measured_fps))
-        full_row.setdefault("control_mode", self.control_mode)
-        target_transition = None
-        target_id_transition = None
-        with self._lock:
-            try:
-                self._frame_writer.writerow(full_row)
-                self._frame_count += 1
-                try:
-                    self._max_target_reacquisition_stable_frames = max(
-                        self._max_target_reacquisition_stable_frames,
-                        int(full_row.get("target_reacquisition_stable_frames", 0) or 0),
-                    )
-                except (TypeError, ValueError):
-                    pass
-                target_present = full_row.get("target_present", False)
-                if isinstance(target_present, str):
-                    target_present = target_present.strip().lower() in {"1", "true", "yes"}
-                if target_present:
-                    self._target_frame_count += 1
-                    try:
-                        valid_roi_count = int(full_row.get("roi_valid_count", 0) or 0)
-                    except (TypeError, ValueError):
-                        valid_roi_count = 0
-                    if valid_roi_count > 0:
-                        self._valid_roi_frame_count += 1
-                if self.metadata.get("auto_sequence"):
-                    target_present = bool(target_present)
-                    in_crossing_action = str(full_row.get("auto_phase_id", "")) == "crossing_start"
-                    previous_present = self._last_auto_target_present
-                    loss_was_in_crossing = self._target_loss_started_in_crossing
-                    if previous_present is not None and target_present != previous_present:
-                        if target_present:
-                            self._target_reacquisition_event_count += 1
-                            if loss_was_in_crossing:
-                                self._crossing_target_reacquisition_event_count += 1
-                                self._crossing_reacquisition_stability_active = True
-                                self._max_crossing_target_reacquisition_stable_frames = 0
-                            if self._target_loss_started_unix is not None:
-                                loss_duration = max(0.0, now - self._target_loss_started_unix)
-                                self._max_completed_target_loss_duration_s = max(
-                                    self._max_completed_target_loss_duration_s,
-                                    loss_duration,
-                                )
-                                if loss_was_in_crossing:
-                                    self._max_completed_crossing_target_loss_duration_s = max(
-                                        self._max_completed_crossing_target_loss_duration_s,
-                                        loss_duration,
-                                    )
-                            self._target_loss_started_unix = None
-                            self._target_loss_started_in_crossing = False
-                            target_transition = "target_reacquired"
-                        else:
-                            self._target_loss_event_count += 1
-                            self._target_loss_started_unix = now
-                            self._target_loss_started_in_crossing = in_crossing_action
-                            if in_crossing_action or loss_was_in_crossing:
-                                self._crossing_target_loss_event_count += 1
-                                if self._crossing_reacquisition_stability_active or in_crossing_action:
-                                    self._crossing_reacquisition_stability_active = False
-                                    self._max_crossing_target_reacquisition_stable_frames = 0
-                            target_transition = "target_lost"
-                    if self._crossing_reacquisition_stability_active and target_present:
-                        try:
-                            stable_frames = int(
-                                full_row.get("target_reacquisition_stable_frames", 0) or 0
-                            )
-                            self._max_crossing_target_reacquisition_stable_frames = max(
-                                self._max_crossing_target_reacquisition_stable_frames,
-                                stable_frames,
-                            )
-                        except (TypeError, ValueError):
-                            pass
-                    self._last_auto_target_present = target_present
-                    current_target_id = str(full_row.get("target_id", "")).strip()
-                    if target_present and current_target_id:
-                        previous_target_id = self._last_auto_target_id
-                        if previous_target_id and current_target_id != previous_target_id:
-                            self._target_id_change_count += 1
-                            if in_crossing_action:
-                                self._crossing_target_id_change_count += 1
-                            target_id_transition = (previous_target_id, current_target_id)
-                        self._last_auto_target_id = current_target_id
-            except Exception as exc:
-                self._handle_error(exc)
-        if target_transition:
-            self.log_event(
-                target_transition,
-                "Tự ghi nhận chuyển trạng thái hiển thị của mục tiêu đã chọn",
-                {
-                    "frame_idx": full_row.get("frame_idx", ""),
-                    "target_id": full_row.get("target_id", ""),
-                    "auto_phase_id": full_row.get("auto_phase_id", ""),
-                    "target_present": bool(target_present),
-                },
-            )
-        if target_id_transition:
-            self.log_event(
-                "target_id_changed",
-                "Mã mục tiêu thay đổi khi mục tiêu vẫn đang hiển thị",
-                {
-                    "previous_target_id": target_id_transition[0],
-                    "target_id": target_id_transition[1],
-                    "frame_idx": full_row.get("frame_idx", ""),
-                    "auto_phase_id": full_row.get("auto_phase_id", ""),
-                },
-            )
-
-    def close(self, status: str = "process_exit") -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if not self.enabled:
-            return
-        end_time = time.time()
-        try:
-            self.log_event("run_finished", status)
-            self.metadata.update(
-                {
-                    "ended_at_utc": _utc_iso(end_time),
-                    "duration_s": round(end_time - self._start_unix, 3),
-                    "status": status,
-                    "counts": {
-                        "frames": self._frame_count,
-                        "commands": self._command_count,
-                        "odometry": self._odom_count,
-                        "events": self._event_count,
-                        "ground_truth_samples": self._ground_truth_count,
-                        "target_loss_events": self._target_loss_event_count,
-                        "target_reacquisition_events": self._target_reacquisition_event_count,
-                        "target_id_change_count": self._target_id_change_count,
-                        "max_completed_target_loss_duration_s": round(
-                            self._max_completed_target_loss_duration_s, 4
-                        ),
-                        "crossing_target_loss_events": self._crossing_target_loss_event_count,
-                        "crossing_target_reacquisition_events": self._crossing_target_reacquisition_event_count,
-                        "crossing_target_id_change_count": self._crossing_target_id_change_count,
-                        "max_completed_crossing_target_loss_duration_s": round(
-                            self._max_completed_crossing_target_loss_duration_s, 4
-                        ),
-                    },
-                    "files": [
-                        "run_metadata.json",
-                        "frames.csv",
-                        "commands.csv",
-                        "odometry.csv",
-                        "events.jsonl",
-                        "ground_truth.csv",
-                        "operator_notes.md",
-                    ],
-                }
-            )
-            self._write_metadata()
-        except Exception as exc:
-            print(f"[experiment_logger] finalization failed: {exc}", file=sys.stderr)
-        finally:
-            for handle in self._files:
-                try:
-                    handle.close()
-                except Exception:
-                    pass
-            self.enabled = False
-
+        self.ena

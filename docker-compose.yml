@@ -25,14 +25,10 @@ services:
       - ROS_MASTER_URI=http://localhost:11311
       - ROS_IP=
       - ROS_HOSTNAME=
-      - EXPERIMENT_CONFIG=${EXPERIMENT_CONFIG:-runtime_baseline}
-      - EXPERIMENT_SCENARIO=${EXPERIMENT_SCENARIO:-unspecified}
-      - EXPERIMENT_RUN_ID=${EXPERIMENT_RUN_ID:-}
       - EXPERIMENT_LOGGING=${EXPERIMENT_LOGGING:-1}
       - EXPERIMENT_LOG_ROOT=/app/experiments/logs
-      - EXPERIMENT_RECORD_RGBD=${EXPERIMENT_RECORD_RGBD:-0}
+      - EXPERIMENT_RECORD_RGBD=${EXPERIMENT_RECORD_RGBD:-1}
       - MIR_CONTROL_MODE=${MIR_CONTROL_MODE:-live}
-      - E1_IMPLEMENTED_CONFIGS=${E1_IMPLEMENTED_CONFIGS:-p_original}
     
     # Network mode for ROS communication
     network_mode: host
@@ -52,6 +48,12 @@ services:
       # Application code (for development)
       - ./src:/app/src:ro
       - ./assets:/app/assets:ro
+      # Reuse the already-downloaded InsightFace models across container recreation.
+      - ${HOME}/.insightface:/root/.insightface:ro
+      # Include deployment files in the experiment software fingerprint
+      - ./Dockerfile:/app/Dockerfile:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      - ./run_mir.sh:/app/run_mir.sh:ro
       # Experiment tools and paper-oriented logs; kept outside the container
       - ./experiments:/app/experiments:rw
       
