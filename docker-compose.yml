@@ -27,7 +27,7 @@ services:
       - ROS_HOSTNAME=
       - EXPERIMENT_LOGGING=${EXPERIMENT_LOGGING:-1}
       - EXPERIMENT_LOG_ROOT=/app/experiments/logs
-      - EXPERIMENT_RECORD_RGBD=${EXPERIMENT_RECORD_RGBD:-0}
+      - EXPERIMENT_RECORD_RGBD=${EXPERIMENT_RECORD_RGBD:-1}
       - MIR_CONTROL_MODE=${MIR_CONTROL_MODE:-live}
     
     # Network mode for ROS communication
@@ -48,6 +48,8 @@ services:
       # Application code (for development)
       - ./src:/app/src:ro
       - ./assets:/app/assets:ro
+      # Reuse the already-downloaded InsightFace models across container recreation.
+      - ${HOME}/.insightface:/root/.insightface:ro
       # Include deployment files in the experiment software fingerprint
       - ./Dockerfile:/app/Dockerfile:ro
       - ./docker-compose.yml:/app/docker-compose.yml:ro
