@@ -54,6 +54,9 @@ GUIDANCE_ONLY_COMPATIBLE_UI_HASHES = {
 GUIDANCE_ONLY_COMPATIBLE_MAIN_HASHES = {
     "cfca47ae18e5b3607ec46a516e21a45120edb84fbb61a48c01648269ca3e1837",
 }
+COMPATIBLE_INSIGHTFACE_CACHE_COMPOSE_HASHES = {
+    "336368106a1da98e1d12436b02fcd42d8cc2f26fc469a5870fff6c01f0cea298",
+}
 
 
 class ResearchPanel(QWidget):
@@ -3296,6 +3299,9 @@ class ResearchPanel(QWidget):
             compatible_prior_hashes = {
                 "src/research_ui.py": GUIDANCE_ONLY_COMPATIBLE_UI_HASHES,
                 "src/main.py": GUIDANCE_ONLY_COMPATIBLE_MAIN_HASHES,
+                # Only adds a read-only mount for the existing model cache;
+                # this does not change the experiment protocol or controller.
+                "docker-compose.yml": COMPATIBLE_INSIGHTFACE_CACHE_COMPOSE_HASHES,
             }
             compatible_guidance_snapshot = set(recorded_sources) == set(current_sources)
             for key, current_hash in current_sources.items():
