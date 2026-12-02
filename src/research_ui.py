@@ -46,12 +46,13 @@ from research_scheduler import (
 )
 
 
-# This exact prior UI snapshot differs only by the post-G1 guidance handoff.
-# All capture, robot-control, protocol, and model hashes still have to match,
-# so the already completed G0/G1 records remain valid after this display-only
-# workflow update without weakening checks for measurement code.
+# Exact earlier snapshots changed only the post-G1 user workflow. G0/G1
+# capture, motion policy, protocol, and model sources are still fingerprinted.
 GUIDANCE_ONLY_COMPATIBLE_UI_HASHES = {
     "81079eae4f937b485b7f6d2da288c2b426ae678bf4d01276045e1c99ecf40fbf",
+}
+GUIDANCE_ONLY_COMPATIBLE_MAIN_HASHES = {
+    "cfca47ae18e5b3607ec46a516e21a45120edb84fbb61a48c01648269ca3e1837",
 }
 
 
@@ -110,6 +111,18 @@ class ResearchPanel(QWidget):
         self._loaded_schedule_task_id = ""
         self._schedule_pause_state = False
         self._g2_handoff_running = False
+        self._auto_sensor_only = False
+        self._auto_brake_only = False
+        self._auto_guided_workflow = False
+        self._auto_start_queued = False
+        self._auto_distance_stable_frames = 0
+        self._auto_brake_moving_duration_s = 0.0
+        self._auto_brake_last_moving_sample = None
+        self._auto_brake_stop_requested = False
+        self._auto_brake_pre_stop_speed_mps = None
+        self._auto_brake_start_logged = False
+        self._auto_pause_after_run = False
+        self._auto_stop_gesture_latched = False
         self._selected_study = "A"
         self._geometry_pixel_selected = False
         self._g0_auto_events = set()
@@ -468,8 +481,10 @@ class ResearchPanel(QWidget):
                 f"{campaign_id} — CHƯA SẴN SÀNG", campaign_id
             )
         self.schedule_distances_edit = QLineEdit()
+        self.schedule_distances_edit.setText("1.4, 1.8, 2.2, 2.6")
         self.schedule_distances_edit.setPlaceholderText("4 khoảng cách m, ví dụ: 0.8, 1.2, 1.6, 2.0")
         self.schedule_pitches_edit = QLineEdit()
+        self.schedule_pitches_edit.setText("25, 30, 35")
         self.schedule_pitches_edit.setPlaceholderText("3 góc độ, ví dụ: 20, 25, 30")
         self.schedule_speeds_edit = QLineEdit()
         self.schedule_speeds_edit.setText("0.05, 0.10")
@@ -498,6 +513,7 @@ class ResearchPanel(QWidget):
         self.schedule_trial_label = QLabel("Các lượt hợp lệ sẽ tự chuyển tiếp sau khi log qua kiểm tra.")
         self.schedule_trial_label.setWordWrap(True)
         schedule_form = QFormLayout()
+        self.schedule_form = schedule_form
         schedule_form.addRow("Ma trận thu:", self.schedule_campaign_combo)
         schedule_form.addRow("Khoảng cách D tĩnh (m):", self.schedule_distances_edit)
         schedule_form.addRow("Pitch D tĩnh (độ):", self.schedule_pitches_edit)
@@ -685,6 +701,322 @@ class ResearchPanel(QWidget):
         self._loaded_schedule_task_id = ""
         self._prepare_next_schedule_task()
 
+    def _ensure_auto_d_static_session(self):
+        """Create the first post-G1 matrix and wait for the first stable range."""
+        if self.run_active or self._auto_start_queued or not self._g1_gate_complete:
+            return
+        if self.phase_combo.currentData() != "pilot" or self.study_combo.currentData() != "D":
+            return
+        if self.schedule_campaign_combo.currentData() != "D_STATIC":
+            return
+        if self.control_mode != "live":
+            self.schedule_trial_label.setText(
+                "G1 đạt, nhưng D tĩnh cần camera LIVE. Mở ứng dụng ở chế độ LIVE để tự bắt đầu."
+            )
+            return
+        session = self.research_session
+        if session and session.data.get("state") in {"active", "paused"}:
+            was_guided = self._auto_guided_workflow
+            self._auto_sensor_only = (
+                session.data.get("campaign") == "D_STATIC"
+                and session.data.get("settings", {}).get("distance_capture_mode")
+                == "sensor_bin_only_no_ground_truth"
+            )
+            self._auto_guided_workflow = self._auto_sensor_only
+            task = session.current_task()
+            if task and task.get("task_id") != self._loaded_schedule_task_id:
+                self._prepare_next_schedule_task()
+            elif self._auto_guided_workflow and not was_guided:
+                self._refresh()
+            return
+        if session and session.data.get("state") == "completed":
+            return
+        if not (self._has_verified_phase_run("preflight") and self._has_verified_phase_run("g1")):
+            return
+        if not self._software_snapshot.get("source_snapshot_complete") or not self._software_snapshot.get("yolo_weights_sha256"):
+            self.schedule_trial_label.setText("Đang chờ checksum code/model đầy đủ; chưa mở phiên đo.")
+            return
+        if os.environ.get("EXPERIMENT_RECORD_RGBD", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+            self.schedule_trial_label.setText("RGB-D chưa bật; không tự mở phiên vì mỗi lượt cần bag riêng.")
+            return
+        try:
+            camera_height = float(os.environ.get("CAMERA_HEIGHT_M", "1.80"))
+            front_offset = float(os.environ.get("ROBOT_LENGTH_M", "0.89"))
+            if camera_height <= 0 or front_offset <= 0:
+                raise ValueError("camera geometry is not positive")
+            self.point_height.setValue(camera_height)
+            self.point_offset.setValue(front_offset)
+            settings = self._campaign_settings("D_STATIC")
+            settings.update({
+                "distance_capture_mode": "sensor_bin_only_no_ground_truth",
+                "geometry_values_source": "configured_nominal_camera_height_and_robot_length",
+                "independent_reference_available": False,
+                "sensor_stability_frames": 10,
+                "sensor_bin_tolerance_m": 0.10,
+            })
+            self.research_session = ResearchSession.create(
+                self._session_root(), "D_STATIC", settings,
+                self._software_snapshot, self.operator_edit.text().strip() or LAB_SETUP["operator_id"],
+            )
+        except (ScheduleError, OSError, TypeError, ValueError) as exc:
+            self.schedule_trial_label.setText(f"Chưa thể tự lập ma trận D tĩnh: {exc}")
+            return
+        self._auto_sensor_only = True
+        self._auto_guided_workflow = True
+        self._schedule_pause_state = False
+        self._loaded_schedule_task_id = ""
+        self._set_combo_data(self.schedule_campaign_combo, "D_STATIC")
+        self._prepare_next_schedule_task()
+        self.schedule_trial_label.setText(
+            "Đã tự lập ma trận D tĩnh. Đang chờ bạn đứng đúng khoảng cách được hướng dẫn; "
+            "đủ 10 frame ổn định thì lượt và rosbag tự bắt đầu."
+        )
+
+    def on_owner_registered(self):
+        """Start the next eligible post-G1 campaign as soon as face registration finishes."""
+        self._g0_owner_registered = True
+        self._refresh()
+
+        # _refresh() transfers a verified G1 run into G2. Do not make the
+        # operator gesture a second time merely to wake the automatic campaign.
+        if (
+            not self.run_active
+            and self.phase_combo.currentData() == "pilot"
+            and self.study_combo.currentData() == "D"
+            and self._g1_gate_complete
+        ):
+            campaign = self.schedule_campaign_combo.currentData()
+            if campaign == "D_BRAKE":
+                self._ensure_auto_d_brake_session()
+            else:
+                self._ensure_auto_d_static_session()
+
+        session = self.research_session
+        if not session or session.data.get("state") not in {"active", "paused"}:
+            if not self._g1_gate_complete:
+                self.schedule_trial_label.setText(
+                    "Khuôn mặt đã đăng ký. Đang chờ ứng dụng xác minh tự động G0/G1 để mở ma trận kế tiếp; "
+                    "không cần bấm nút bắt đầu."
+                )
+            elif os.environ.get("EXPERIMENT_RECORD_RGBD", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+                self.schedule_trial_label.setText(
+                    "G0/G1 đã đạt nhưng ghi RGB-D chưa bật. Cần khởi chạy lại với EXPERIMENT_RECORD_RGBD=1; "
+                    "phiên chưa bắt đầu và robot vẫn bị khóa."
+                )
+        self._refresh_schedule_controls()
+
+    def _ensure_auto_d_brake_session(self):
+        """Create the odometry-only D brake pilot after D static is complete."""
+        if (
+            self.run_active or self._auto_start_queued or not self._auto_guided_workflow
+            or not self._g1_gate_complete or self.control_mode != "live"
+            or self.schedule_campaign_combo.currentData() != "D_BRAKE"
+        ):
+            return
+        session = self.research_session
+        if session and session.data.get("state") in {"active", "paused"}:
+            was_guided = self._auto_guided_workflow
+            self._auto_brake_only = (
+                session.data.get("campaign") == "D_BRAKE"
+                and session.data.get("settings", {}).get("distance_capture_mode")
+                == "odom_only_no_external_video"
+            )
+            self._auto_guided_workflow = self._auto_brake_only
+            task = session.current_task()
+            if task and task.get("task_id") != self._loaded_schedule_task_id:
+                self._prepare_next_schedule_task()
+            elif self._auto_guided_workflow and not was_guided:
+                self._refresh()
+            return
+        if session:
+            if session.data.get("state") != "completed":
+                return
+            if session.data.get("campaign") != "D_STATIC":
+                return
+        elif not self._auto_guided_workflow:
+            return
+        if not (self._has_verified_phase_run("preflight") and self._has_verified_phase_run("g1")):
+            return
+        if os.environ.get("EXPERIMENT_RECORD_RGBD", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+            self.schedule_trial_label.setText("RGB-D chưa bật; D phanh chưa thể tự mở lượt.")
+            return
+        try:
+            self.floor_edit.setText(self.floor_edit.text().strip() or LAB_SETUP["floor_type"])
+            self.robot_firmware_edit.setText(
+                self.robot_firmware_edit.text().strip() or LAB_SETUP["robot_firmware"]
+            )
+            self.payload_position_edit.setText(LAB_SETUP["payload_position"])
+            settings = self._campaign_settings("D_BRAKE")
+            settings.update({
+                "distance_capture_mode": "odom_only_no_external_video",
+                "independent_reference_available": False,
+                "automatic_motion_start": True,
+                "automatic_stop_after_moving_s": 4.0,
+                "start_distance_m": 2.20,
+                "start_distance_stability_frames": 10,
+            })
+            self.research_session = ResearchSession.create(
+                self._session_root(), "D_BRAKE", settings,
+                self._software_snapshot, self.operator_edit.text().strip() or LAB_SETUP["operator_id"],
+            )
+        except (ScheduleError, OSError, TypeError, ValueError) as exc:
+            self.schedule_trial_label.setText(f"Chưa thể tự lập ma trận D phanh: {exc}")
+            return
+        self._auto_sensor_only = False
+        self._auto_brake_only = True
+        self._schedule_pause_state = False
+        self._loaded_schedule_task_id = ""
+        self._prepare_next_schedule_task()
+        self.schedule_trial_label.setText(
+            "Đã hoàn tất D tĩnh; tự chuyển sang D phanh. Đứng cách camera 2,20 m ổn định 10 frame để tự bắt đầu. "
+            "MiR sẽ bám ở tốc độ giới hạn của lượt và tự dừng sau 4 giây chuyển động; giơ 3 ngón hoặc nhấn Tạm dừng đo để dừng."
+        )
+
+    def _expected_auto_distance(self):
+        session = self.research_session
+        task = session.current_task() if session else None
+        if not task or session.data.get("campaign") != "D_STATIC":
+            return None
+        cursor = int(task.get("point_cursor", 0))
+        order = task.get("point_order", [])
+        if cursor >= len(order):
+            return None
+        distance_index = int(order[cursor])
+        planned = float(task["planned_distances_m"][str(distance_index)])
+        return distance_index, planned, cursor
+
+    def _auto_start_scheduled_run(self):
+        self._auto_start_queued = False
+        if (
+            not (self._auto_sensor_only or self._auto_brake_only)
+            or self.run_active or not self.research_session
+            or self.research_session.data.get("state") != "active"
+        ):
+            return
+        task = self.research_session.current_task()
+        if not task or task.get("status") != "pending":
+            return
+        self._refresh()
+        if not self.start_button.isEnabled():
+            self.schedule_trial_label.setText(
+                "Đang chờ điều kiện thu hợp lệ. Xem mục trạng thái; robot vẫn bị khóa trong D tĩnh."
+            )
+            return
+        self._start_run()
+
+    def _observe_auto_brake_start(self, target_selected, distance_m):
+        if not self._auto_brake_only or not self.research_session:
+            return
+        if (
+            self.run_active
+            or self.research_session.data.get("state") != "active"
+            or self.research_session.data.get("campaign") != "D_BRAKE"
+        ):
+            self._auto_distance_stable_frames = 0
+            return
+        task = self.research_session.current_task()
+        if not task or task.get("status") != "pending":
+            self._auto_distance_stable_frames = 0
+            return
+        start_distance = float(
+            self.research_session.data.get("settings", {}).get("start_distance_m", 2.20)
+        )
+        stable_required = int(
+            self.research_session.data.get("settings", {}).get("start_distance_stability_frames", 10)
+        )
+        try:
+            observed = float(distance_m)
+            in_gate = (
+                target_selected and math.isfinite(observed)
+                and abs(observed - start_distance) <= 0.05
+            )
+        except (TypeError, ValueError):
+            in_gate = False
+        self._auto_distance_stable_frames = self._auto_distance_stable_frames + 1 if in_gate else 0
+        self.schedule_trial_label.setText(
+            f"D PHANH — block {task.get('block_id', '?')}/3, tốc độ giới hạn {float(task.get('speed_cap_mps', 0.0)):.2f} m/s, "
+            "không tải bổ sung. Sau khi lượt tự mở, đi thẳng ra xa; MiR tự bám và tự dừng sau 4 giây chuyển động.\n"
+            f"Đứng cách camera {start_distance:.2f} ± 0.05 m: ổn định "
+            f"{self._auto_distance_stable_frames}/{stable_required} frame thì tự mở lượt."
+        )
+        if self._auto_distance_stable_frames >= stable_required and not self._auto_start_queued:
+            self._auto_distance_stable_frames = 0
+            self._auto_start_queued = True
+            QTimer.singleShot(0, self._auto_start_scheduled_run)
+
+    def _observe_auto_distance(self, target_selected, distance_m):
+        if not self._auto_sensor_only or not self.research_session:
+            self._auto_distance_stable_frames = 0
+            return
+        if self.research_session.data.get("state") != "active":
+            self._auto_distance_stable_frames = 0
+            return
+        expected = self._expected_auto_distance()
+        if expected is None:
+            self._auto_distance_stable_frames = 0
+            return
+        distance_index, planned_distance, cursor = expected
+        tolerance = float(
+            self.research_session.data.get("settings", {}).get("sensor_bin_tolerance_m", 0.10)
+        )
+        stable_required = int(
+            self.research_session.data.get("settings", {}).get("sensor_stability_frames", 10)
+        )
+        try:
+            observed = float(distance_m)
+            in_band = target_selected and math.isfinite(observed) and abs(observed - planned_distance) <= tolerance
+        except (TypeError, ValueError):
+            observed = math.nan
+            in_band = False
+        self._auto_distance_stable_frames = self._auto_distance_stable_frames + 1 if in_band else 0
+        if not self.run_active:
+            task = self.current_schedule_trial or {}
+            setup_instruction = (
+                f"Ma trận D tĩnh — pitch {float(task.get('pitch_deg', 30.0)):g}°; "
+                f"lần đặt camera {int(task.get('placement_index', 1))}/3. "
+                "Ứng dụng không có cảm biến xác nhận góc gá; đặt camera theo mốc đang hướng dẫn."
+            )
+            self.schedule_trial_label.setText(
+                f"{setup_instruction}\n"
+                f"BƯỚC {cursor + 1}/4: đứng ở khoảng cách camera hiển thị {planned_distance:.2f} ± {tolerance:.2f} m. "
+                f"Ổn định {self._auto_distance_stable_frames}/{stable_required} frame; đủ là tự ghi lượt và rosbag."
+            )
+            if self._auto_distance_stable_frames >= stable_required and not self._auto_start_queued:
+                self._auto_distance_stable_frames = 0
+                self._auto_start_queued = True
+                QTimer.singleShot(0, self._auto_start_scheduled_run)
+            return
+        if self._auto_distance_stable_frames < stable_required:
+            return
+        task = self.current_schedule_trial
+        session = self.research_session
+        if not task or not session or session.data.get("campaign") != "D_STATIC":
+            self._auto_distance_stable_frames = 0
+            return
+        info = dict(self.current_task or self._collect_info())
+        info.update({
+            "auto_event": True,
+            "event_capture_source": "filtered_camera_distance_stability",
+            "distance_index": distance_index,
+            "distance_bin_center_m": planned_distance,
+            "camera_distance_estimate_m": observed,
+            "distance_bin_tolerance_m": tolerance,
+            "stable_frames": stable_required,
+            "placement_index": task.get("placement_index", ""),
+            "scheduled_pitch_deg": task.get("pitch_deg", ""),
+            "pose_readback_available": False,
+            "reference_mode": "sensor_only_no_ground_truth",
+        })
+        self.event_requested.emit("distance_band_capture", info)
+        session.update_point_cursor(task["task_id"], cursor + 1)
+        self.current_schedule_trial = session.current_task()
+        self._auto_distance_stable_frames = 0
+        self._update_scheduled_point_prompt()
+        if cursor + 1 >= int(task.get("required_measurements", 4)):
+            self._auto_stop_waiting_for_rest = False
+            self._research_stop_event_seen = True
+            QTimer.singleShot(0, self._stop_run)
+
     def _prepare_next_schedule_task(self):
         session = self.research_session
         if not session:
@@ -775,11 +1107,21 @@ class ResearchPanel(QWidget):
                 self.point_distance_index.setValue(distance_index)
                 self.point_g_ref.setValue(0.0)
                 self._geometry_pixel_selected = False
-                self.schedule_trial_label.setText(
-                    prefix + f"{task['instructions']}\n\nPunto {cursor + 1}/4: khoảng cách danh định {planned:.3f} m. "
-                    "Đo g_ref thực tế bằng dụng cụ ngoài; chọn pixel mục tiêu trên preview; nhập g_ref và độ bất định rồi ghi điểm. "
-                    f"Đã hoàn tất {done} lượt trong phiên."
-                )
+                if self._auto_sensor_only:
+                    self.schedule_trial_label.setText(
+                        prefix + f"Thiết lập theo lịch: pitch {float(task['pitch_deg']):g}°; lần đặt {int(task['placement_index'])}/3. "
+                        "Ứng dụng không đọc lại góc gá; đặt camera theo hướng dẫn trước khi đứng vào mốc khoảng cách.\n\n"
+                        f"BƯỚC {cursor + 1}/4 — Đứng sao cho số khoảng cách camera hiển thị gần {planned:.2f} m "
+                        "và giữ yên. Khi khoảng cách nằm trong ±0,10 m đủ 10 frame liên tiếp, ứng dụng tự bắt đầu/ghi điểm. "
+                        "Không cần bấm nút hay nhập g_ref. Đây là độ ổn định của số đo camera, không phải phép đo độ chính xác. "
+                        f"Đã hoàn tất {done} lượt trong phiên."
+                    )
+                else:
+                    self.schedule_trial_label.setText(
+                        prefix + f"{task['instructions']}\n\nPunto {cursor + 1}/4: khoảng cách danh định {planned:.3f} m. "
+                        "Đo g_ref thực tế bằng dụng cụ ngoài; chọn pixel mục tiêu trên preview; nhập g_ref và độ bất định rồi ghi điểm. "
+                        f"Đã hoàn tất {done} lượt trong phiên."
+                    )
             else:
                 self.schedule_trial_label.setText(
                     prefix + "Đã ghi đủ 4 điểm trong lượt này. Kết thúc lượt để kiểm tra dữ liệu và chuyển sang placement/pitch tiếp theo."
@@ -790,16 +1132,49 @@ class ResearchPanel(QWidget):
             )
 
     def _toggle_research_session_pause(self):
-        if not self.research_session or self.run_active:
+        if not self.research_session:
             return
         if self.research_session.data.get("state") == "paused":
+            task = self.research_session.current_task()
+            if task and task.get("status") in {"incomplete", "interrupted"}:
+                self.research_session.retry(task["task_id"])
             self.research_session.resume()
             self._schedule_pause_state = False
+            self._loaded_schedule_task_id = ""
             self._prepare_next_schedule_task()
+        elif self.run_active:
+            self._auto_pause_after_run = True
+            self._auto_distance_stable_frames = 0
+            self.status_label.setText("Đang tạm dừng phép đo; lượt dở được lưu riêng, không bị ghi đè.")
+            self._stop_run()
         else:
             self.research_session.pause()
             self._schedule_pause_state = True
-            self.schedule_trial_label.setText("Phiên đã tạm dừng và được lưu. Bấm Tiếp tục phiên khi sẵn sàng.")
+            self.schedule_trial_label.setText("Đã tạm dừng và lưu tiến độ. Nhấn cùng nút để tiếp tục.")
+            self._refresh_schedule_controls()
+
+    def observe_operator_stop_gesture(self):
+        """Three-finger stop ends the current capture and pauses the auto schedule."""
+        if not self._auto_guided_workflow or not self.research_session:
+            return
+        if self.run_active:
+            if self._auto_brake_only:
+                self._queue_research_stop(
+                    "DỪNG D phanh bằng cử chỉ 3 ngón",
+                    event_source="confirmed_three_finger_gesture",
+                )
+                return
+            info = dict(self.current_task or self._collect_info())
+            info.update({"auto_event": True, "event_capture_source": "confirmed_three_finger_gesture"})
+            self.event_requested.emit("operator_stop_gesture", info)
+            self._auto_pause_after_run = True
+            self._auto_distance_stable_frames = 0
+            QTimer.singleShot(0, self._stop_run)
+        elif self.research_session.data.get("state") == "active":
+            self.research_session.pause()
+            self._schedule_pause_state = True
+            self._auto_distance_stable_frames = 0
+            self.schedule_trial_label.setText("Đã dừng bằng cử chỉ 3 ngón; tiến độ được lưu và phiên đã tạm dừng.")
             self._refresh_schedule_controls()
 
     def _skip_scheduled_trial(self):
@@ -884,7 +1259,35 @@ class ResearchPanel(QWidget):
                 issues.append("Bag RGB-D chưa mở lại/giải mã thành công sau khi đóng.")
         events = self._read_csv_rows(run_dir / "events.csv")
         event_names = [row.get("event", "") for row in events]
-        if self.research_session.data["campaign"] == "D_STATIC":
+        sensor_only = (
+            self.research_session.data["campaign"] == "D_STATIC"
+            and self.research_session.data.get("settings", {}).get("distance_capture_mode")
+            == "sensor_bin_only_no_ground_truth"
+        )
+        if sensor_only:
+            capture_rows = [row for row in events if row.get("event") == "distance_band_capture"]
+            expected_indices = [str(value) for value in task.get("point_order", [])]
+            capture_indices = []
+            for row in capture_rows:
+                try:
+                    details = json.loads(row.get("data_json") or "{}")
+                    capture_indices.append(str(details.get("distance_index", "")))
+                    if (
+                        details.get("reference_mode") != "sensor_only_no_ground_truth"
+                        or int(details.get("stable_frames", 0) or 0) < 10
+                    ):
+                        issues.append("Mẫu khoảng cách thiếu nhãn sensor-only hoặc 10 frame ổn định.")
+                        break
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    issues.append("Không đọc được chi tiết mẫu khoảng cách tự động.")
+                    break
+            if len(capture_rows) != int(task.get("required_measurements", 4)):
+                issues.append("Thiếu mẫu khoảng cách ổn định tự động; lượt chưa đủ 4 điểm.")
+            if sorted(capture_indices) != sorted(expected_indices):
+                issues.append("Các khoảng cách được chụp không khớp thứ tự điểm đã lập.")
+            if metadata.get("reference_ready"):
+                issues.append("Không nhất quán: lượt sensor-only bị đánh dấu có tham chiếu độc lập.")
+        if self.research_session.data["campaign"] == "D_STATIC" and not sensor_only:
             measurements = self._read_csv_rows(run_dir / "study_measurements.csv")
             expected_indices = [str(value) for value in task["point_order"]]
             actual_indices = [row.get("distance_index", "") for row in measurements]
@@ -925,12 +1328,16 @@ class ResearchPanel(QWidget):
                     issues.append("Điểm đo thiếu khoảng cách danh định hợp lệ.")
                     break
         elif self.research_session.data["campaign"] == "D_BRAKE":
+            odom_only = (
+                self.research_session.data.get("settings", {}).get("distance_capture_mode")
+                == "odom_only_no_external_video"
+            )
             if metadata.get("control_mode") != "live" or not metadata.get("safety_checked"):
                 issues.append("Lượt phanh không được ghi ở chế độ live hoặc thiếu xác nhận an toàn.")
             for event in ("sync_marker", "stop_command", "brake_start", "robot_rest"):
-                if event not in event_names:
+                if event not in event_names and not (odom_only and event == "sync_marker"):
                     issues.append(f"Thiếu mốc sự kiện {event}.")
-            if event_names.count("sync_marker") < 2:
+            if not odom_only and event_names.count("sync_marker") < 2:
                 issues.append("Cần hai mốc đồng bộ video ngoài.")
             try:
                 cap = float(metadata.get("speed_cap_applied_mps"))
@@ -974,6 +1381,13 @@ class ResearchPanel(QWidget):
             "passed": not issues,
             "task_id": task["task_id"],
             "run_dir": str(run_dir),
+            "analysis_scope": (
+                "sensor_output_stability_only_no_accuracy_claim"
+                if self.research_session.data.get("campaign") == "D_STATIC"
+                and self.research_session.data.get("settings", {}).get("distance_capture_mode")
+                == "sensor_bin_only_no_ground_truth"
+                else "planned_research_measurement"
+            ),
             "issues": issues,
             "counts": counts,
             "event_names": event_names,
@@ -1003,9 +1417,41 @@ class ResearchPanel(QWidget):
         self.current_task = None
         self.current_schedule_trial = None
         self._loaded_schedule_task_id = ""
+        if self._auto_pause_after_run:
+            self._auto_pause_after_run = False
+            session.pause()
+            self._schedule_pause_state = True
+            self._prepare_next_schedule_task()
+            self.schedule_trial_label.setText(
+                "Đã tạm dừng. Lượt đang làm được giữ riêng và sẽ được tạo lượt thử lại khi bạn tiếp tục."
+            )
+            self._refresh()
+            return
         if validation.get("passed"):
             self.status_label.setText(
                 f"Lượt {task_id} đã qua kiểm tra log. Đang nạp hướng dẫn cho lượt tiếp theo; robot vẫn khóa."
+            )
+        elif self._auto_guided_workflow and int(task.get("attempt", 1)) < 3:
+            try:
+                retried = session.retry(task_id)
+            except ScheduleError:
+                retried = None
+            if retried:
+                self.current_schedule_trial = None
+                self._loaded_schedule_task_id = ""
+                self._auto_distance_stable_frames = 0
+                self._prepare_next_schedule_task()
+                self.schedule_trial_label.setText(
+                    f"Lượt thiếu dữ liệu đã được giữ riêng; tự tạo lượt thử lại {retried['attempt']}/3. "
+                    "Đứng tại khoảng cách đang hướng dẫn, không cần bấm nút."
+                )
+                self._refresh()
+                return
+        elif self._auto_guided_workflow:
+            session.pause()
+            self._schedule_pause_state = True
+            self.schedule_trial_label.setText(
+                "Đã giữ đủ 3 lần thử nhưng vẫn chưa đủ mẫu ổn định. Phiên tự tạm dừng; kiểm tra vị trí/camera rồi nhấn Tiếp tục đo."
             )
         else:
             self.schedule_trial_label.setText(
@@ -1015,6 +1461,12 @@ class ResearchPanel(QWidget):
             )
         self._prepare_next_schedule_task()
         self._refresh()
+        if validation.get("passed") and self._auto_sensor_only:
+            self._auto_distance_stable_frames = 0
+            self.schedule_trial_label.setText(
+                "Lượt hợp lệ đã lưu. Ma trận tự chuyển sang bước kế tiếp; đứng tại khoảng cách tiếp theo "
+                "được hướng dẫn, đủ 10 frame là tự bắt đầu."
+            )
 
     def _mode_text(self):
         names = {
@@ -1271,19 +1723,45 @@ class ResearchPanel(QWidget):
                 task = self.current_schedule_trial or (self.research_session.current_task() if self.research_session else None) or {}
                 done = int(task.get("point_cursor", 0))
                 required = int(task.get("required_measurements", policy["d_static_required_points_per_trial"]))
-                prompt = (
-                    ("BƯỚC 1 — Bắt đầu lượt trong lịch D tĩnh. " if not self.run_active else "")
-                    + "D TĨNH — Không cần giữ một cử chỉ. Với từng điểm: đặt mục tiêu đúng vị trí, "
-                    "nhập g_ref độc lập, bấm vào điểm đánh dấu trên ảnh để chọn pixel, rồi bấm Ghi điểm. "
-                    f"Tiến độ lượt {done}/{required} điểm; đủ điểm sẽ tự chuyển ma trận. Còn tối đa {remaining} giây."
-                )
+                if self._auto_sensor_only:
+                    expected = self._expected_auto_distance()
+                    next_distance = expected[1] if expected else 0.0
+                    prompt = (
+                        f"D TĨNH — {task.get('instructions', '')}\n"
+                        f"Đứng để số camera hiển thị gần {next_distance:.2f} m, giữ yên 10 frame; "
+                        "ứng dụng tự mở lượt, ghi rosbag và chụp mẫu. Sau mỗi mẫu, bước tới khoảng cách kế tiếp hiện trong bảng. "
+                        f"Tiến độ {done}/{required}. Có thể tạm dừng bằng nút Tạm dừng đo hoặc giơ 3 ngón. "
+                        "Đây là thống kê độ ổn định của số đo camera; không phải sai số độ chính xác vì không có g_ref độc lập."
+                    )
+                else:
+                    prompt = (
+                        ("BƯỚC 1 — Bắt đầu lượt trong lịch D tĩnh. " if not self.run_active else "")
+                        + "D TĨNH — Không cần giữ một cử chỉ. Với từng điểm: đặt mục tiêu đúng vị trí, "
+                        "nhập g_ref độc lập, bấm vào điểm đánh dấu trên ảnh để chọn pixel, rồi bấm Ghi điểm. "
+                        f"Tiến độ lượt {done}/{required} điểm; đủ điểm sẽ tự chuyển ma trận. Còn tối đa {remaining} giây."
+                    )
             elif study == "D" and profile == "D_BRAKE":
-                prompt = (
-                    ("BƯỚC 1 — Khi đã sẵn sàng khu vực, nhấn Bắt đầu lượt D phanh. " if not self.run_active else "")
-                    + "D PHANH — Làm theo thứ tự trên lịch; cho MiR chạy ổn định ở trần tốc độ của lượt, "
-                    "đánh dấu stop_command một lần, rồi đứng yên. /odom tự ghi brake_start và robot_rest; "
-                    f"đến robot_rest lượt tự đóng. Còn tối đa {remaining} giây; hết hạn thiếu mốc sẽ lưu CHƯA ĐẠT."
-                )
+                if self._auto_brake_only:
+                    task = self.current_schedule_trial or {}
+                    speed_s = min(
+                        float(RUN_TIMING_POLICIES["g1"]["moving_duration_s"]),
+                        self._auto_brake_moving_duration_s,
+                    )
+                    prompt = (
+                        f"D PHANH — lượt {task.get('sequence_index', '?')}/6, giới hạn "
+                        f"{float(task.get('speed_cap_mps', 0.0)):.2f} m/s. "
+                        "Chờ robot đứng yên, lùi thẳng cho số camera đạt 2,20 m trong 10 frame; "
+                        "MiR tự bắt đầu bám, tự gửi lệnh dừng sau 4 giây chuyển động và /odom tự ghi đến khi đứng yên. "
+                        f"Đã ghi chuyển động {speed_s:.1f}/4.0 giây; còn tối đa {remaining} giây. "
+                        "Giơ 3 ngón hoặc nhấn Tạm dừng đo để dừng sớm."
+                    )
+                else:
+                    prompt = (
+                        ("BƯỚC 1 — Khi đã sẵn sàng khu vực, nhấn Bắt đầu lượt D phanh. " if not self.run_active else "")
+                        + "D PHANH — Làm theo thứ tự trên lịch; cho MiR chạy ổn định ở trần tốc độ của lượt, "
+                        "đánh dấu stop_command một lần, rồi đứng yên. /odom tự ghi brake_start và robot_rest; "
+                        f"đến robot_rest lượt tự đóng. Còn tối đa {remaining} giây; hết hạn thiếu mốc sẽ lưu CHƯA ĐẠT."
+                    )
             else:
                 prompt = (
                     "KỊCH BẢN ĐANG KHÓA — Chưa thu lượt này. Xem lý do khóa ở trạng thái bên dưới."
@@ -1403,10 +1881,18 @@ class ResearchPanel(QWidget):
                     f"đủ {required} điểm tự đóng lượt. Trần còn {self._format_countdown(maximum_left)}."
                 )
             elif study == "D" and profile == "D_BRAKE":
-                text = (
-                    f"D PHANH — đánh dấu stop_command khi muốn dừng; /odom tự ghi brake_start và robot_rest, "
-                    f"sau robot_rest lượt tự đóng. Trần còn {self._format_countdown(maximum_left)}; hết giờ thiếu mốc là CHƯA ĐẠT."
-                )
+                if self._auto_brake_only:
+                    moving_left = max(0.0, 4.0 - self._auto_brake_moving_duration_s)
+                    text = (
+                        f"D PHANH — tự phát lệnh dừng sau khi đủ 4 giây chuyển động "
+                        f"(còn {moving_left:.1f} giây chuyển động); /odom xác nhận phanh và đứng yên. "
+                        f"Trần lượt còn {self._format_countdown(maximum_left)}."
+                    )
+                else:
+                    text = (
+                        f"D PHANH — đánh dấu stop_command khi muốn dừng; /odom tự ghi brake_start và robot_rest, "
+                        f"sau robot_rest lượt tự đóng. Trần còn {self._format_countdown(maximum_left)}; hết giờ thiếu mốc là CHƯA ĐẠT."
+                    )
             else:
                 text = (
                     f"LƯỢT PILOT — trần còn {self._format_countdown(maximum_left)}. "
@@ -1592,18 +2078,56 @@ class ResearchPanel(QWidget):
                 self._odom_rest_since_monotonic = now
         else:
             self._odom_rest_since_monotonic = None
-        if not self.run_active or self.phase_combo.currentData() != "g1":
+        if not self.run_active:
             return
-        if speed > 0.02:
-            self._g1_moving_odom_samples += 1
-            previous = self._g1_last_moving_sample_monotonic
-            if previous is not None:
-                delta = now - previous
-                if 0.0 < delta <= 0.2:
-                    self._g1_moving_duration_s += delta
-            self._g1_last_moving_sample_monotonic = now
-        else:
-            self._g1_last_moving_sample_monotonic = None
+        if self.phase_combo.currentData() == "g1":
+            if speed > 0.02:
+                self._g1_moving_odom_samples += 1
+                previous = self._g1_last_moving_sample_monotonic
+                if previous is not None:
+                    delta = now - previous
+                    if 0.0 < delta <= 0.2:
+                        self._g1_moving_duration_s += delta
+                self._g1_last_moving_sample_monotonic = now
+            else:
+                self._g1_last_moving_sample_monotonic = None
+            return
+        if (
+            self._auto_brake_only and self.phase_combo.currentData() == "pilot"
+            and self.research_session
+            and self.research_session.data.get("campaign") == "D_BRAKE"
+            and self.current_schedule_trial
+        ):
+            if self._auto_brake_stop_requested and not self._auto_brake_start_logged:
+                pre_stop_speed = float(self._auto_brake_pre_stop_speed_mps or 0.0)
+                drop_threshold = max(0.02, pre_stop_speed * 0.05)
+                if 0.03 < pre_stop_speed <= 0.05 and speed <= pre_stop_speed - drop_threshold:
+                    info = dict(self.current_task or self._collect_info())
+                    info.update({
+                        "auto_event": True,
+                        "event_capture_source": "odometry_speed_drop_after_stop",
+                        "pre_stop_speed_mps": pre_stop_speed,
+                        "observed_speed_mps": speed,
+                        "brake_start_drop_threshold_mps": drop_threshold,
+                    })
+                    self.event_requested.emit("brake_start", info)
+                    self._auto_brake_start_logged = True
+            if speed > 0.02:
+                previous = self._auto_brake_last_moving_sample
+                if previous is not None:
+                    delta = now - previous
+                    if 0.0 < delta <= 0.2:
+                        self._auto_brake_moving_duration_s += delta
+                self._auto_brake_last_moving_sample = now
+            else:
+                self._auto_brake_last_moving_sample = None
+            required_s = float(
+                self.research_session.data.get("settings", {}).get("automatic_stop_after_moving_s", 4.0)
+            )
+            if self._auto_brake_moving_duration_s >= required_s:
+                self._queue_research_stop(
+                    f"D phanh tự động đủ {required_s:g} giây chuyển động; đang ghi đến lúc robot dừng."
+                )
 
     def _queue_research_stop(self, reason, event_source="automatic_data_gate", timeout=False):
         if not self.run_active or self._auto_stop_waiting_for_rest:
@@ -1624,9 +2148,18 @@ class ResearchPanel(QWidget):
                 "auto_timeout": bool(timeout),
                 "auto_timeout_reason": str(reason) if timeout else "",
             })
+        if self._auto_brake_only:
+            self._auto_brake_stop_requested = True
+            self._auto_brake_pre_stop_speed_mps = self._latest_odom_speed_mps
+            self._auto_brake_start_logged = False
         self._g1_stop_event_logged = True
         self.event_requested.emit("stop_command", info)
         self.motion_inhibit_requested.emit(True)
+        if self._auto_sensor_only:
+            self._auto_stop_waiting_for_rest = False
+            self.status_label.setText(f"{reason}; đang tự đóng lượt tĩnh và lưu dữ liệu.")
+            QTimer.singleShot(0, self._stop_run)
+            return
         self.status_label.setText(
             f"{reason}; đã gửi lệnh 0 và đang chờ /odom xác nhận đứng yên."
             if self.control_mode == "live" else f"{reason}; đang đóng và lưu lượt."
@@ -1873,7 +2406,21 @@ class ResearchPanel(QWidget):
             except (TypeError, ValueError):
                 brake_metadata_ok = False
         consent_ok = self.consent_check.isChecked() if human_study and phase in {"pilot", "evaluation"} else True
-        reference_ok = self.reference_check.isChecked() if study["reference_required"] and phase in {"pilot", "evaluation"} else True
+        reference_ok = (
+            self.reference_check.isChecked()
+            if study["reference_required"] and phase in {"pilot", "evaluation"}
+            else True
+        )
+        if (
+            self._auto_sensor_only and study_id == "D"
+            and condition_id == "static_geometry" and phase == "pilot"
+        ):
+            reference_ok = True
+        if (
+            self._auto_brake_only and study_id == "D"
+            and profile_id == "D_BRAKE" and phase == "pilot"
+        ):
+            reference_ok = True
         sync_ok = self.preflight_checks[1].isChecked() if phase in {"pilot", "evaluation"} else True
         recording_ok = rgbd_enabled or (
             phase not in {"pilot", "evaluation"} and not g0_bag_requested
@@ -2030,8 +2577,8 @@ class ResearchPanel(QWidget):
             not active and not self.run_active
             and self.schedule_campaign_combo.currentData() not in BLOCKED_CAMPAIGNS
         )
-        self.schedule_pause_button.setEnabled(active and not self.run_active and bool(task))
-        self.schedule_pause_button.setText("Tiếp tục phiên" if state == "paused" else "Tạm dừng phiên")
+        self.schedule_pause_button.setEnabled(active and bool(task))
+        self.schedule_pause_button.setText("Tiếp tục đo" if state == "paused" else "Tạm dừng đo")
         self.schedule_skip_button.setEnabled(bool(
             active and not self.run_active and task
             and task.get("status") in {"pending", "incomplete", "interrupted"}
@@ -2064,6 +2611,55 @@ class ResearchPanel(QWidget):
         ):
             self.battery_edit.setEnabled(False)
             self.payload_position_edit.setEnabled(False)
+        auto_guided = bool(
+            self._auto_guided_workflow
+            or (
+                self._g1_gate_complete
+                and self.phase_combo.currentData() == "pilot"
+                and self.study_combo.currentData() == "D"
+                and self.schedule_campaign_combo.currentData() == "D_STATIC"
+            )
+        )
+        if auto_guided:
+            for widget in (
+                self.schedule_campaign_combo, self.schedule_distances_edit,
+                self.schedule_pitches_edit, self.schedule_speeds_edit,
+                self.schedule_payloads_edit, self.schedule_create_button,
+                self.schedule_skip_button, self.schedule_retry_button,
+                self.schedule_cancel_button, self.start_button, self.stop_button,
+                self.motion_button, self.event_combo, self.event_button,
+                self.point_button, self.reference_button,
+                self.study_combo, self.phase_combo, self.profile_combo,
+                self.condition_combo, self.block_spin, self.repeat_spin,
+                self.participant_edit, self.operator_edit, self.notes_edit,
+                self.speed_target_edit, self.payload_edit, self.floor_edit,
+                self.battery_edit, self.robot_firmware_edit, self.payload_position_edit,
+                self.point_distance_index, self.point_placement_index,
+                self.point_pitch, self.point_height, self.point_offset,
+                self.point_g_ref, self.point_pixel_x, self.point_pixel_y,
+                self.point_note, self.consent_check, self.reference_check,
+            ):
+                widget.setVisible(False)
+                if hasattr(self, "session_form"):
+                    label = self.session_form.labelForField(widget)
+                    if label is not None:
+                        label.setVisible(False)
+                label = self.schedule_form.labelForField(widget)
+                if label is not None:
+                    label.setVisible(False)
+            self.schedule_pause_button.setVisible(active)
+            self.reference_box.setVisible(False)
+            self.point_box.setVisible(False)
+            self.schedule_create_button.setVisible(False)
+            self.schedule_skip_button.setVisible(False)
+            self.schedule_retry_button.setVisible(False)
+            self.schedule_cancel_button.setVisible(False)
+            self.start_button.setVisible(False)
+            self.stop_button.setVisible(False)
+            self.motion_button.setVisible(False)
+            self.event_combo.setVisible(False)
+            self.event_button.setVisible(False)
+            self.point_button.setVisible(False)
 
     @staticmethod
     def _campaign_start_guidance(campaign):
@@ -2071,16 +2667,16 @@ class ResearchPanel(QWidget):
             return (
                 "G1 ĐÃ ĐẠT — bước tiếp theo: G2 / ma trận D TĨNH. Tổng 36 điểm: "
                 "4 khoảng cách × 3 góc pitch × 3 lần đặt độc lập; giao diện chia thành 9 lượt, mỗi lượt ghi 4 điểm. "
-                "Nhập 4 khoảng cách và 3 pitch ở ô phía trên; dùng số đo thực cho chiều cao camera và offset tới mép trước. "
-                "Mỗi điểm cần g_ref từ phép đo độc lập và pixel mục tiêu trên ảnh. Khi đủ 4 điểm, giao diện tự chuyển lượt; "
-                "ma trận này không làm robot di chuyển. Bấm “Lập phiên theo kế hoạch” để bắt đầu."
+                "Sau khi đăng ký owner, ứng dụng tự lập phiên và tự bắt đầu từng lượt khi khoảng cách hiển thị ổn định 10 frame. "
+                "Làm theo yêu cầu thay đổi vị trí/góc đang hiện; không cần bấm bắt đầu hay ghi từng điểm. "
+                "Robot bị khóa trong D tĩnh. Chế độ hiện tại ghi độ ổn định từ camera, không có g_ref độc lập nên không kết luận độ chính xác."
             )
         if campaign == "D_BRAKE":
             return (
                 "G1 ĐÃ ĐẠT — ma trận D PHANH gồm 6 lượt: 0,05 và 0,10 m/s, mỗi mức 3 lần, tải thêm 0 kg. "
-                "Bấm “Lập phiên theo kế hoạch”; mỗi lượt sẽ hiện tốc độ và bước cần làm. Khi lượt chạy: bấm Bắt đầu, "
-                "mở khóa chuyển động khi khu vực sẵn sàng, chờ MiR chạy ổn định rồi đánh dấu stop_command. "
-                "Ứng dụng gửi lệnh 0, tự ghi brake_start/robot_rest và chuyển sang lượt kế tiếp sau khi log đạt."
+                "Sau đăng ký owner, đứng cách camera 2,20 ± 0,05 m đủ 10 frame. Mỗi lượt tự mở, MiR bám theo ở trần tốc độ đã đặt, "
+                "tự dừng sau 4 giây chuyển động và tự chuyển lượt sau khi /odom xác nhận đứng yên. "
+                "Để lặp lại, lùi ra mốc 2,20 m khi giao diện yêu cầu. Tạm dừng bằng nút duy nhất hoặc giơ 3 ngón."
             )
         if campaign == "B_R0":
             return (
@@ -2091,6 +2687,21 @@ class ResearchPanel(QWidget):
         if campaign in BLOCKED_CAMPAIGNS:
             return BLOCKED_CAMPAIGNS[campaign]
         return "G1 đã đạt. Chọn ma trận G2 khả thi rồi bấm “Lập phiên theo kế hoạch”; giao diện sẽ hướng dẫn từng lượt."
+
+    def _next_unfinished_auto_campaign(self):
+        completed = set()
+        for path in self._session_root().glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if data.get("state") == "completed":
+                completed.add(data.get("campaign"))
+        if "D_BRAKE" in completed:
+            return "B_R0"
+        if "D_STATIC" in completed:
+            return "D_BRAKE"
+        return "D_STATIC"
 
     def _handoff_to_g2_if_gates_passed(self):
         if self._g2_handoff_running or self.run_active:
@@ -2106,8 +2717,11 @@ class ResearchPanel(QWidget):
         self._g1_gate_complete = True
         self._set_combo_data(self.phase_combo, "pilot")
         self._set_combo_data(self.study_combo, "D")
-        if self.schedule_campaign_combo.findData("D_STATIC") >= 0:
-            self._set_combo_data(self.schedule_campaign_combo, "D_STATIC")
+        next_campaign = self._next_unfinished_auto_campaign()
+        if next_campaign in {"D_BRAKE", "B_R0"}:
+            self._auto_guided_workflow = True
+        if self.schedule_campaign_combo.findData(next_campaign) >= 0:
+            self._set_combo_data(self.schedule_campaign_combo, next_campaign)
         self._refresh()
         self._g2_handoff_running = False
         return True
@@ -2239,6 +2853,32 @@ class ResearchPanel(QWidget):
                     info["research_task_spec"].update({
                         "planned_distances_m": scheduled_task["planned_distances_m"],
                         "point_order": scheduled_task["point_order"],
+                        "distance_capture_mode": session_data.get("settings", {}).get(
+                            "distance_capture_mode", "independent_geometry_reference"
+                        ),
+                        "independent_reference_available": session_data.get("settings", {}).get(
+                            "independent_reference_available", True
+                        ),
+                        "camera_height_m": session_data.get("settings", {}).get("camera_height_m", ""),
+                        "front_offset_m": session_data.get("settings", {}).get("front_offset_m", ""),
+                        "geometry_values_source": session_data.get("settings", {}).get(
+                            "geometry_values_source", "measured"
+                        ),
+                    })
+                elif session_data["campaign"] == "D_BRAKE":
+                    info["research_task_spec"].update({
+                        "distance_capture_mode": session_data.get("settings", {}).get(
+                            "distance_capture_mode", "independent_video_and_odometry"
+                        ),
+                        "automatic_motion_start": bool(
+                            session_data.get("settings", {}).get("automatic_motion_start", False)
+                        ),
+                        "automatic_stop_after_moving_s": session_data.get("settings", {}).get(
+                            "automatic_stop_after_moving_s", ""
+                        ),
+                        "independent_reference_available": session_data.get("settings", {}).get(
+                            "independent_reference_available", True
+                        ),
                     })
                 self.research_session.mark_started(scheduled_task["task_id"])
                 self.current_schedule_trial = scheduled_task
@@ -2279,6 +2919,12 @@ class ResearchPanel(QWidget):
                 self._g1_frame_count = 0
                 self._g1_auto_stop_queued = False
                 self._g1_auto_timeout = False
+            elif self._auto_brake_only and info["research_phase"] == "pilot":
+                self._auto_brake_moving_duration_s = 0.0
+                self._auto_brake_last_moving_sample = None
+                self._auto_brake_stop_requested = False
+                self._auto_brake_pre_stop_speed_mps = None
+                self._auto_brake_start_logged = False
             self._research_stop_event_seen = False
             self._auto_stop_waiting_for_rest = False
             self._auto_timeout_reason = ""
@@ -2311,8 +2957,12 @@ class ResearchPanel(QWidget):
         self.motion_button.blockSignals(True)
         self.motion_button.setChecked(False)
         self.motion_button.blockSignals(False)
-        auto_start_motion = info["research_phase"] == "g1"
+        auto_start_motion = bool(
+            info["research_phase"] == "g1"
+            or (self._auto_brake_only and info["research_phase"] == "pilot")
+        )
         info["g1_auto_start"] = auto_start_motion
+        info["auto_brake_follow"] = bool(self._auto_brake_only and info["research_phase"] == "pilot")
         info["motion_inhibited_by_protocol"] = not auto_start_motion
         self.current_task = dict(info)
         self.motion_inhibit_requested.emit(not auto_start_motion)
@@ -2643,14 +3293,18 @@ class ResearchPanel(QWidget):
         if not self._software_snapshot["source_snapshot_complete"] or not recorded_sources:
             return False
         if recorded_sources != current_sources:
-            ui_path = "src/research_ui.py"
-            ui_hash = recorded_sources.get(ui_path, "")
-            compatible_guidance_snapshot = (
-                ui_hash in GUIDANCE_ONLY_COMPATIBLE_UI_HASHES
-                and set(recorded_sources) == set(current_sources)
-                and {key: value for key, value in recorded_sources.items() if key != ui_path}
-                == {key: value for key, value in current_sources.items() if key != ui_path}
-            )
+            compatible_prior_hashes = {
+                "src/research_ui.py": GUIDANCE_ONLY_COMPATIBLE_UI_HASHES,
+                "src/main.py": GUIDANCE_ONLY_COMPATIBLE_MAIN_HASHES,
+            }
+            compatible_guidance_snapshot = set(recorded_sources) == set(current_sources)
+            for key, current_hash in current_sources.items():
+                recorded_hash = recorded_sources.get(key, "")
+                if recorded_hash == current_hash:
+                    continue
+                if recorded_hash not in compatible_prior_hashes.get(key, set()):
+                    compatible_guidance_snapshot = False
+                    break
             if not compatible_guidance_snapshot:
                 return False
         current_weights = self._software_snapshot["yolo_weights_sha256"]
@@ -2928,6 +3582,18 @@ class ResearchPanel(QWidget):
             and self.phase_combo.currentData() in {"preflight", "g1"}
         ):
             self._refresh()
+        if (
+            target_selected and not self.run_active
+            and self.phase_combo.currentData() == "pilot"
+            and self.study_combo.currentData() == "D"
+            and self._g1_gate_complete
+        ):
+            if self.schedule_campaign_combo.currentData() == "D_BRAKE":
+                self._ensure_auto_d_brake_session()
+            else:
+                self._ensure_auto_d_static_session()
+        self._observe_auto_distance(target_selected, target_distance_m)
+        self._observe_auto_brake_start(target_selected, target_distance_m)
 
     def update_controller_safety_state(self, is_tracking=False, loss_latched=False, stable_frames=0):
         self.controller_state_label.setText(
