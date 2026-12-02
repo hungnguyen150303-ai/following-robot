@@ -939,6 +939,7 @@ class MainWindow(QMainWindow):
         self.parking_orientation = None
         self.is_registering_face = False  # Biến mới để theo dõi trạng thái đăng ký khuôn mặt
         self.is_idle = True  # Biến mới để theo dõi trạng thái chờ đăng ký khuôn mặt
+        self._three_finger_stop_latched = False
         self.experiment_frame_idx = 0
         self.command_generated_this_frame = False
         self.experiment_run_active = False
@@ -1395,6 +1396,9 @@ class MainWindow(QMainWindow):
             # Enter follow mode only after the distance gate and countdown.
             self.is_idle = False
             gesture_command = 'follow'
+        elif run_info.get('auto_brake_follow'):
+            self.is_idle = False
+            gesture_command = 'follow'
         self.experiment_run_active = True
         experiment_capture_active = True
         self.current_experiment_run_id = logger.run_id
@@ -1589,6 +1593,18 @@ class MainWindow(QMainWindow):
                 'event_capture_source': run_info.get('event_capture_source', ''),
                 'guided_protocol_id': run_info.get('guided_protocol_id', ''),
                 'detected_frame_count': run_info.get('detected_frame_count', ''),
+                'distance_index': run_info.get('distance_index', ''),
+                'distance_bin_center_m': run_info.get('distance_bin_center_m', ''),
+                'camera_distance_estimate_m': run_info.get('camera_distance_estimate_m', ''),
+                'distance_bin_tolerance_m': run_info.get('distance_bin_tolerance_m', ''),
+                'stable_frames': run_info.get('stable_frames', ''),
+                'placement_index': run_info.get('placement_index', ''),
+                'scheduled_pitch_deg': run_info.get('scheduled_pitch_deg', ''),
+                'pose_readback_available': run_info.get('pose_readback_available', ''),
+                'reference_mode': run_info.get('reference_mode', ''),
+                'pre_stop_speed_mps': run_info.get('pre_stop_speed_mps', ''),
+                'observed_speed_mps': run_info.get('observed_speed_mps', ''),
+                'brake_start_drop_threshold_mps': run_info.get('brake_start_drop_threshold_mps', ''),
                 'ros_time_s': rospy.get_time(),
             },
             ros_time_s=rospy.get_time(),
@@ -2452,6 +2468,9 @@ class MainWindow(QMainWindow):
         roi_rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
         results = hands.process(roi_rgb)
 
+        if not results.multi_hand_landmarks:
+            self._three_finger_stop_latched = False
+
         if results.multi_hand_landmarks:
             for hand_landmarks in results.multi_hand_landmarks:
                 fingers_up = self.count_fingers(hand_landmarks)
@@ -2468,6 +2487,7 @@ class MainWindow(QMainWindow):
                 else:
                     gesture = None
                     confirm_frames = 0
+                    self._three_finger_stop_latched = False
 
                 if gesture:
                     if gesture == current_gesture:
@@ -2476,6 +2496,9 @@ class MainWindow(QMainWindow):
                             if gesture != "parking":
                                 gesture_command = gesture
                             gesture_frames = 0
+                            if gesture == "stop" and not self._three_finger_stop_latched:
+                                self._three_finger_stop_latched = True
+                                self.experiment_panel.observe_operator_stop_gesture()
                             if gesture == "parking" and self.parking_position is not None and self.parking_orientation is not None:
                                 target_person = next((p for p in person_list if p['id'] == target_id), None)
                                 if target_person and gesture_command == "stop" and target_person['distance'] < 2.0:
@@ -3241,8 +3264,11 @@ class MainWindow(QMainWindow):
                     gesture_command = "stop"
                     self.face_status_label.setText("Hoàn thành bước 3/3")
                     self.face_status_label.setStyleSheet("font-size: 11pt; color: green;")
-                    self.status_label.setText("Đã đăng ký khuôn mặt — robot đang tạm dừng")
+                    self.status_label.setText(
+                        "Đã đăng ký khuôn mặt — đang tự mở bài đo kế tiếp; làm theo hướng dẫn trên giao diện"
+                    )
                     self.status_label.setStyleSheet("font-size: 12pt; color: green;")
+                    self.experiment_panel.on_owner_registered()
                     QTimer.singleShot(2000, lambda: self.face_status_label.setText("Đã đăng ký khuôn mặt"))
                     QTimer.singleShot(2000,
                                       lambda: self.face_status_label.setStyleSheet("font-size: 11pt; color: green;"))
