@@ -2381,6 +2381,17 @@ class MainWindow(QMainWindow):
             note=note,
         )
 
+    def _complete_face_registration_handoff(self):
+        """Defer Qt workflow changes until the current camera-frame callback returns."""
+        try:
+            self.experiment_panel.on_owner_registered()
+        except Exception as exc:
+            rospy.logerr("Không mở được bài đo sau đăng ký mặt: %s", exc)
+            self.status_label.setText(
+                "Đăng ký mặt xong nhưng chưa mở được bài đo; robot vẫn bị khóa. Xem log ứng dụng."
+            )
+            self.experiment_panel.motion_inhibit_requested.emit(True)
+
     def process_frame(self, color_frame, depth_frame):
         global target_id, person_list, is_tracking, is_recognizing, lost_time, current_frame, is_sound_playing
         yolo_start_ns = time.monotonic_ns()
@@ -3268,7 +3279,7 @@ class MainWindow(QMainWindow):
                         "Đã đăng ký khuôn mặt — đang tự mở bài đo kế tiếp; làm theo hướng dẫn trên giao diện"
                     )
                     self.status_label.setStyleSheet("font-size: 12pt; color: green;")
-                    self.experiment_panel.on_owner_registered()
+                    QTimer.singleShot(0, self._complete_face_registration_handoff)
                     QTimer.singleShot(2000, lambda: self.face_status_label.setText("Đã đăng ký khuôn mặt"))
                     QTimer.singleShot(2000,
                                       lambda: self.face_status_label.setStyleSheet("font-size: 11pt; color: green;"))
