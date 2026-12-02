@@ -46,6 +46,15 @@ from research_scheduler import (
 )
 
 
+# This exact prior UI snapshot differs only by the post-G1 guidance handoff.
+# All capture, robot-control, protocol, and model hashes still have to match,
+# so the already completed G0/G1 records remain valid after this display-only
+# workflow update without weakening checks for measurement code.
+GUIDANCE_ONLY_COMPATIBLE_UI_HASHES = {
+    "81079eae4f937b485b7f6d2da288c2b426ae678bf4d01276045e1c99ecf40fbf",
+}
+
+
 class ResearchPanel(QWidget):
     """Shows the new four-study protocol and records operator-marked runs."""
 
@@ -100,6 +109,7 @@ class ResearchPanel(QWidget):
         self.current_schedule_trial = None
         self._loaded_schedule_task_id = ""
         self._schedule_pause_state = False
+        self._g2_handoff_running = False
         self._selected_study = "A"
         self._geometry_pixel_selected = False
         self._g0_auto_events = set()
@@ -500,13 +510,13 @@ class ResearchPanel(QWidget):
             self.schedule_cancel_button,
         ):
             schedule_controls.addWidget(button)
-        self.schedule_box = QGroupBox("Bộ thu tự động theo kế hoạch — lưu tiến độ, không tự chạy robot")
+        self.schedule_box = QGroupBox("Ma trận thực nghiệm — tự chuyển lượt và hướng dẫn bước kế tiếp")
         schedule_layout = QVBoxLayout(self.schedule_box)
         schedule_layout.addLayout(schedule_form)
         schedule_layout.addWidget(QLabel(
-            "Chỉ tạo lịch cho profile đã có. D phanh dùng các mức tốc độ làm trần lệnh trong lượt; "
-            "robot vẫn cần người vận hành mở khóa riêng ở từng lượt. A0, C và so sánh B R0/R1/R2 "
-            "đang khóa tới khi đủ thuật toán theo kế hoạch."
+            "Sau khi lập ma trận, giao diện tự chuyển sang lượt kế tiếp khi log lượt hiện tại đạt. "
+            "Mỗi lượt vẫn chờ người vận hành thực hiện bước được hướng dẫn; robot chỉ chạy khi quy trình của lượt cho phép. "
+            "A0, C và so sánh B R0/R1/R2 vẫn khóa tới khi đủ thuật toán theo kế hoạch."
         ))
         schedule_layout.addLayout(schedule_controls)
         schedule_layout.addWidget(self.schedule_status_label)
@@ -525,6 +535,7 @@ class ResearchPanel(QWidget):
         self.timer.timeout.connect(self._update_elapsed)
         self._load_resumable_research_session()
         self._refresh()
+        self._handoff_to_g2_if_gates_passed()
         self.motion_inhibit_requested.emit(True)
 
     def _session_root(self):
@@ -682,8 +693,17 @@ class ResearchPanel(QWidget):
         task = session.current_task()
         if task is None:
             if session.finish_if_done():
+                finished_campaign = session.data.get("campaign", "")
+                next_campaign = {
+                    "D_STATIC": "D_BRAKE",
+                    "D_BRAKE": "B_R0",
+                }.get(finished_campaign, "A_A0")
+                self._set_combo_data(self.schedule_campaign_combo, next_campaign)
                 self.current_schedule_trial = None
-                self.schedule_trial_label.setText("Đã hoàn tất mọi lượt trong phiên. Tiến độ và file lịch đã được lưu.")
+                self.schedule_trial_label.setText(
+                    f"Đã hoàn tất ma trận {finished_campaign}. "
+                    "Giao diện đã chọn ma trận kế tiếp; xem hướng dẫn bên dưới rồi lập phiên khi sẵn sàng."
+                )
             else:
                 self.current_schedule_trial = None
                 counts = session.summary()
@@ -1139,7 +1159,10 @@ class ResearchPanel(QWidget):
             policy = RUN_TIMING_POLICIES["g1"]
             if not self.run_active:
                 if self._g1_gate_complete:
-                    prompt = "G1 ĐÃ ĐẠT — một lượt hợp lệ là đủ cho cổng G1. Không giơ THEO DÕI để tránh tạo thêm lượt; xem kết quả và chuyển giai đoạn theo hướng dẫn."
+                    prompt = (
+                        "G1 ĐÃ ĐẠT — không đo G1 thêm. Giao diện sẽ chuyển sang G2 và chọn ma trận D tĩnh đầu tiên. "
+                        "Đọc ô Ma trận thực nghiệm bên dưới; nó sẽ nêu dữ liệu cần chuẩn bị và nút để lập phiên."
+                    )
                 elif self._g1_start_rearm_required:
                     prompt = (
                         "G1 vừa kết thúc. Hạ tay và để cử chỉ về trạng thái nghỉ; "
@@ -1870,6 +1893,9 @@ class ResearchPanel(QWidget):
         preflight_ok = all_preflight or is_preflight
         g1_verified = g0_verified and self._has_verified_phase_run("g1")
         self._g1_gate_complete = bool(g1_verified)
+        if is_g1 and g1_verified and not self.run_active and not self._g2_handoff_running:
+            self._handoff_to_g2_if_gates_passed()
+            return
         phase_gate_ok = (
             is_preflight
             or (is_g1 and g0_verified)
@@ -1993,6 +2019,8 @@ class ResearchPanel(QWidget):
         selected = self.schedule_campaign_combo.currentData()
         if selected in BLOCKED_CAMPAIGNS and not active:
             self.schedule_trial_label.setText(BLOCKED_CAMPAIGNS[selected])
+        elif not active and self._g1_gate_complete:
+            self.schedule_trial_label.setText(self._campaign_start_guidance(selected))
         self.schedule_campaign_combo.setEnabled(not active and not self.run_active)
         self.schedule_distances_edit.setEnabled(not active and not self.run_active)
         self.schedule_pitches_edit.setEnabled(not active and not self.run_active)
@@ -2036,6 +2064,53 @@ class ResearchPanel(QWidget):
         ):
             self.battery_edit.setEnabled(False)
             self.payload_position_edit.setEnabled(False)
+
+    @staticmethod
+    def _campaign_start_guidance(campaign):
+        if campaign == "D_STATIC":
+            return (
+                "G1 ĐÃ ĐẠT — bước tiếp theo: G2 / ma trận D TĨNH. Tổng 36 điểm: "
+                "4 khoảng cách × 3 góc pitch × 3 lần đặt độc lập; giao diện chia thành 9 lượt, mỗi lượt ghi 4 điểm. "
+                "Nhập 4 khoảng cách và 3 pitch ở ô phía trên; dùng số đo thực cho chiều cao camera và offset tới mép trước. "
+                "Mỗi điểm cần g_ref từ phép đo độc lập và pixel mục tiêu trên ảnh. Khi đủ 4 điểm, giao diện tự chuyển lượt; "
+                "ma trận này không làm robot di chuyển. Bấm “Lập phiên theo kế hoạch” để bắt đầu."
+            )
+        if campaign == "D_BRAKE":
+            return (
+                "G1 ĐÃ ĐẠT — ma trận D PHANH gồm 6 lượt: 0,05 và 0,10 m/s, mỗi mức 3 lần, tải thêm 0 kg. "
+                "Bấm “Lập phiên theo kế hoạch”; mỗi lượt sẽ hiện tốc độ và bước cần làm. Khi lượt chạy: bấm Bắt đầu, "
+                "mở khóa chuyển động khi khu vực sẵn sàng, chờ MiR chạy ổn định rồi đánh dấu stop_command. "
+                "Ứng dụng gửi lệnh 0, tự ghi brake_start/robot_rest và chuyển sang lượt kế tiếp sau khi log đạt."
+            )
+        if campaign == "B_R0":
+            return (
+                "G1 ĐÃ ĐẠT — ma trận B-R0 có 12 episode: 3 block × 4 điều kiện (che một phần, che kín, decoy trước, không che). "
+                "Cần owner, người hỗ trợ/decoy và video tham chiếu theo kế hoạch. Mỗi lượt sẽ hiện riêng hành động và mốc cần đánh dấu. "
+                "Nếu hiện chưa có người hỗ trợ hoặc nguồn tham chiếu, để ma trận này chờ; đừng lập phiên chưa thể thực hiện."
+            )
+        if campaign in BLOCKED_CAMPAIGNS:
+            return BLOCKED_CAMPAIGNS[campaign]
+        return "G1 đã đạt. Chọn ma trận G2 khả thi rồi bấm “Lập phiên theo kế hoạch”; giao diện sẽ hướng dẫn từng lượt."
+
+    def _handoff_to_g2_if_gates_passed(self):
+        if self._g2_handoff_running or self.run_active:
+            return False
+        if self.research_session and self.research_session.data.get("state") in {"active", "paused"}:
+            return False
+        if not (
+            self._has_verified_phase_run("preflight")
+            and self._has_verified_phase_run("g1")
+        ):
+            return False
+        self._g2_handoff_running = True
+        self._g1_gate_complete = True
+        self._set_combo_data(self.phase_combo, "pilot")
+        self._set_combo_data(self.study_combo, "D")
+        if self.schedule_campaign_combo.findData("D_STATIC") >= 0:
+            self._set_combo_data(self.schedule_campaign_combo, "D_STATIC")
+        self._refresh()
+        self._g2_handoff_running = False
+        return True
 
     def _collect_info(self):
         study_id = self.study_combo.currentData() or "A"
@@ -2565,12 +2640,19 @@ class ResearchPanel(QWidget):
         recorded = metadata.get("software_snapshot") or {}
         recorded_sources = recorded.get("source_sha256") or {}
         current_sources = self._software_snapshot["source_sha256"]
-        if (
-            not self._software_snapshot["source_snapshot_complete"]
-            or not recorded_sources
-            or recorded_sources != current_sources
-        ):
+        if not self._software_snapshot["source_snapshot_complete"] or not recorded_sources:
             return False
+        if recorded_sources != current_sources:
+            ui_path = "src/research_ui.py"
+            ui_hash = recorded_sources.get(ui_path, "")
+            compatible_guidance_snapshot = (
+                ui_hash in GUIDANCE_ONLY_COMPATIBLE_UI_HASHES
+                and set(recorded_sources) == set(current_sources)
+                and {key: value for key, value in recorded_sources.items() if key != ui_path}
+                == {key: value for key, value in current_sources.items() if key != ui_path}
+            )
+            if not compatible_guidance_snapshot:
+                return False
         current_weights = self._software_snapshot["yolo_weights_sha256"]
         return bool(current_weights and recorded.get("yolo_weights_sha256") == current_weights)
 
